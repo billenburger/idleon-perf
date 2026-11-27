@@ -110,6 +110,11 @@ capped at about **3.5 GB** whatever `--max-old-space-size` says, or an array
 in the game's code growing past its size limit. The crash report says which
 it was. The launcher also warns when JavaScript memory passes 80% of the cap.
 
+It also watches for the graphics driver resetting under WebGL (a black or
+frozen game rather than a white one) and reloads then too. When one actor
+in the game holds an unusual number of images, the launcher says so: that
+is how a new leak like spelunking's would show up.
+
 If you get a white screen, please open an issue and attach `crashes.log` and
 the `memory-*.csv` from that run. The folder is created where you start
 `idleon-perf`. `--no-auto-reload` keeps the logs but leaves the reload to you;

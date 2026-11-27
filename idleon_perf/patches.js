@@ -70,6 +70,18 @@
     };
   }
 
+  // 5. Crash watch: count WebGL context losses (a GPU/driver reset). Lime recreates the context
+  //    on restore, but the GL cache and the sprite batcher hold state from the old one, so the
+  //    launcher answers a loss with a reload instead (self.__perfGL.lost > 0).
+  if (!self.__perfGL) {
+    const G = self.__perfGL = { lost: 0, restored: 0, lastLost: 0 };
+    const cv = w.__backend && w.__backend.canvas;
+    if (cv) {
+      cv.addEventListener('webglcontextlost', () => { G.lost++; G.lastLost = Date.now(); }, false);
+      cv.addEventListener('webglcontextrestored', () => { G.restored++; }, false);
+    }
+  }
+
   const win = eng.root.stage.window;
   self.__idleonPerf = { version: args.version, eng: eng, fps: args.fps, recycle: !!P.__perfRecycle,
                         renderer: win.context && win.context.type };

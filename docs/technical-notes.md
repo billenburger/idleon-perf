@@ -400,6 +400,10 @@ tiles an hour: the game slows down the longer you spelunk, and a long
 session heads for the 3.5 GB heap cap. This is a plausible cause of the
 spelunking white screens; not yet proven to be *the* cause.
 
+Sushi (ActorEvents_741, menu 102) and sneaking (ActorEvents_623, menu 56)
+were scanned the same way the same day: nothing grew in 2.5 min of play
+each. They only churn garbage (sneaking's heap saw-tooths 120 -> 375 MB).
+
 Fix (`idleon_perf/imagesweep.js`, on by default, `--no-image-sweep` to skip): every
 10 s, for actors with 300+ attached images, remove images that no script can
 reach (walk every actor's and the scene's behaviour fields, arrays, plain
@@ -409,6 +413,38 @@ what `Script.removeImage` does, at most 1,500 a pass. Dry run first: all
 script still held was kept. Live: 7,500 removed in ~70 s, **main thread
 63% -> 36%** at 60 fps in spelunking. A pass costs ~20-27 ms (the reference
 walk), once every 10 s.
+
+### Garbage churn is the autosave, not the minigames (2026-11-27)
+
+Sushi and sneaking heaps saw-tooth by 100-170 MB a minute. A sampling heap
+profile (Chromium 87 ignores `includeObjectsCollectedBy*GC`, so it shows
+what survived the minor GCs: sample from one major GC to the next) puts
+99.5% of the deep-copy allocations under `_event_SAVING` -> `saveGame` ->
+`saveToSharedObject` -> `D.clone`: every local save deep-clones the whole
+game state with the `cloner` library, then drops the copy. A 30 s CPU
+profile: one save, ~100 ms of main thread (a ~6-frame hitch), 0.2% overall.
+**Not patched on purpose**: a faster clone that differs in one edge case
+would corrupt saves. The developer's fix would be to serialize the live
+state directly instead of cloning it first.
+
+### WebGL context loss, leak alarm, one-reload recovery (2026-11-27)
+
+- **WebGL context loss** (GPU/driver reset): Lime recreates the context
+  on restore, but `glcache.js` and the batcher keep state from the old one,
+  so `patches.js` counts `webglcontextlost` (`self.__perfGL`) and the
+  launcher logs it to `crashes.log` and reloads onto WebGL. Verified with
+  `WEBGL_lose_context.loseContext()`: caught in ~2 s, one ~12 s reload.
+- **Leak alarm**: memory-log rows carry the biggest image holder
+  (`attached_top`, `type:count`), the total, the sweep's count and GL
+  losses; the launcher warns once when one actor holds 3,000+ images.
+- **Image sweep idle skip**: the ~25 ms reference walk runs only when a big
+  actor's image count changed or orphans are waiting (else once a minute).
+- **One-reload crash recovery: not possible.** A debugger session still
+  attached to a crashed page blocks its reload (Ctrl+R did nothing until
+  the session closed, twice), so the old session can't carry the WebGL
+  breakpoint across. Reconnecting the moment the page reappears is too
+  late: the game has already created its window. Recovery stays Ctrl+R
+  then the WebGL reload (~25 s).
 
 ## How idleon-perf works
 

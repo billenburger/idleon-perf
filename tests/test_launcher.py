@@ -165,7 +165,9 @@ const imgs = [];
 for (let i = 0; i < 400; i++) imgs.push(img(i, 0));            // orphans: hidden, unreferenced
 const held = img(1000, 0), shown = img(1001, 1);                  // hidden but referenced; visible
 imgs.push(held, shown);
-const script = { _UI: [[held]], _Map: { h: { k: shown } } };
+const keep = [];
+for (let i = 0; i < 400; i++) { const x = img(5000 + i, 1); keep.push(x); imgs.push(x); }   // stay over 300
+const script = { _UI: [[held]], _Map: { h: { k: shown } }, _Keep: keep };
 const actor = { typeID: 713, attachedImages: imgs, behaviors: { behaviors: [{ script }] } };
 const eng = { allActors: { iterator() { let i = 0; const l = [actor]; return { hasNext: () => i < l.length, next: () => l[i++] }; } },
               behaviors: { behaviors: [] } };
@@ -173,8 +175,14 @@ const msg = new Function('return (\n' + fs.readFileSync(process.argv[2], 'utf8')
 tick();                       // first sighting: nothing removed yet
 const first = parent.removed.length;
 now = 25000; tick();          // 25 s later: the orphans go
-console.log(JSON.stringify({ msg, first, removed: parent.removed.length, left: actor.attachedImages.map(x => x.id),
-                             sweepRemoved: self.__perfSweep.removed }));
+const runsBefore = self.__perfSweep.skipped;
+now = 35000; tick();          // nothing changed since: skipped
+const skippedIdle = self.__perfSweep.skipped - runsBefore;
+actor.attachedImages.push(img(2000, 0)); now = 45000; tick();   // a new image: walked again
+console.log(JSON.stringify({ msg, first, removed: parent.removed.length,
+                             left: actor.attachedImages.map(x => x.id).filter(id => id < 5000),
+                             sweepRemoved: self.__perfSweep.removed, skippedIdle,
+                             pendingAfterNew: self.__perfSweep.pending }));
 """
 
 
@@ -191,4 +199,5 @@ def test_image_sweep_removes_only_old_unreferenced_hidden_images(tmp_path):
     assert out["msg"] == "image sweep on"
     assert out["first"] == 0
     assert out["removed"] == 400 and out["sweepRemoved"] == 400
-    assert out["left"] == [1000, 1001]
+    assert out["left"] == [1000, 1001, 2000]
+    assert out["skippedIdle"] == 1 and out["pendingAfterNew"] == 1

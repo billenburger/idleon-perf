@@ -15,11 +15,12 @@
 // attachedImages and from its parent. Generic: any actor with 300+ attached images is checked
 // every 10 s, at most 1,500 removals per pass so the backlog clears without a hitch.
 //
-// self.__perfSweep: {on, removed, runs, last}; .on = false pauses it, .uninstall() stops it.
+// self.__perfSweep: {on, removed, runs, skipped, pending, last}; .on = false pauses it, .uninstall() stops it.
 (function (eng) {
   if (self.__perfSweep) { self.__perfSweep.on = true; return 'image sweep on'; }
-  const S = self.__perfSweep = { on: true, removed: 0, runs: 0, last: 0, byType: {} };
-  const MIN_IMAGES = 300, AGE_MS = 20000, PER_PASS = 1500, EVERY_MS = 10000;
+  const S = self.__perfSweep = { on: true, removed: 0, runs: 0, skipped: 0, pending: 0, last: 0, byType: {} };
+  const MIN_IMAGES = 300, AGE_MS = 20000, PER_PASS = 1500, EVERY_MS = 10000, FULL_EVERY_MS = 60000;
+  let lastSig = '', lastFull = -Infinity;
   const orphanSince = new WeakMap();
   const plain = o => { const p = Object.getPrototypeOf(o); return p === Object.prototype || p === null; };
 
@@ -60,6 +61,13 @@
       if (a && a.attachedImages && a.attachedImages.length >= MIN_IMAGES) big.push(a);
     }
     if (!big.length) return;
+    // The reference walk costs ~20-30 ms. Orphans appear when the game attaches new images, so
+    // skip the pass while no big actor's image count changed and no orphan is waiting to age
+    // out - but still walk at least once a minute.
+    const sig = big.map(a => a.typeID + ':' + a.attachedImages.length).join(',');
+    if (sig === lastSig && !S.pending && now - lastFull < FULL_EVERY_MS) { S.skipped++; return; }
+    lastFull = now;
+    let pending = 0;
     const all = new Set();
     for (const a of big) for (const im of a.attachedImages) all.add(im);
     const live = reachable(all);
@@ -70,8 +78,9 @@
       for (const im of imgs) {
         if (live.has(im) || im.__alpha !== 0) { orphanSince.delete(im); continue; }
         const t = orphanSince.get(im);
-        if (t === undefined) orphanSince.set(im, now);
+        if (t === undefined) { orphanSince.set(im, now); pending++; }
         else if (now - t >= AGE_MS && budget > 0) { dead.add(im); budget--; }
+        else pending++;
       }
       if (!dead.size) continue;
       let j = 0;                                   // compact in place: others hold this array
@@ -81,6 +90,8 @@
       S.removed += dead.size;
       S.byType[a.typeID] = (S.byType[a.typeID] || 0) + dead.size;
     }
+    S.pending = pending;
+    lastSig = big.map(a => a.typeID + ':' + a.attachedImages.length).join(',');
     S.last = performance.now() - now;
   }
 

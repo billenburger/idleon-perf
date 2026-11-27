@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,7 +33,7 @@ else:             # run as a plain script
     from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
     from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 8
+VERSION = 9
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -238,7 +239,8 @@ class GameSession:
     def state(self) -> dict | None:
         return self.cdp.evaluate(
             "(()=>{const w=window.frames[0];const s=w&&w.__idleonPerf;"
-            "return s?{version:s.version,fps:s.fps,recycle:s.recycle,renderer:s.renderer}:null})()")
+            "return s?{version:s.version,fps:s.fps,recycle:s.recycle,renderer:s.renderer,"
+            "glLost:(w.__perfGL||{}).lost||0}:null})()")
 
     def apply(self, fps: float, recycle: bool, gl_cache: bool = True, batch: bool = True,
               atlas: bool = False, summoning: bool = True, image_sweep: bool = True) -> str | None:
@@ -279,32 +281,35 @@ class GameSession:
                 + (f"  swept {now['swept']}" if now.get("swept") else "")), cur
 
 
-def connect(port: int, timeout: float) -> CDP:
+def connect(port: int, timeout: float, poll: float = 1.0) -> CDP:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         url = page_ws_url(port)
         if url:
             return CDP(url)
-        time.sleep(1)
+        time.sleep(poll)
     raise TimeoutError(f"no game page on 127.0.0.1:{port} after {timeout:.0f}s")
 
 
 def recover(s: GameSession, port: int) -> GameSession:
-    """Reload the page after a renderer crash and return a session on it. A crashed page leaves
-    the debugging port, so press Ctrl+R in the game window; the main loop then re-applies the
-    patches (and the WebGL reload). Falls back to asking the player."""
+    """Reload the page after a renderer crash and return a session on it.
+
+    A crashed page leaves the debugging port, and a debugger still attached to it blocks the
+    reload (measured 2026-11-27), so close the session and press Ctrl+R in the game window. The
+    main loop then re-applies the patches and makes the WebGL reload. (Catching the new page's
+    window constructor to get WebGL in the same reload was tried: the page only reappears on
+    the port after the game has passed that point.) Falls back to asking the player."""
     s.cdp.close()
+    new = None
     for attempt in range(2):
         time.sleep(2)
         if not post_ctrl_r():
             break
         try:
-            new = GameSession(connect(port, timeout=20))
+            new = GameSession(connect(port, timeout=20, poll=0.2))
             break
         except TimeoutError:
             continue
-    else:
-        new = None
     if new is None:
         print("   Couldn't reload the game by itself; press Ctrl+R in the game window.")
         new = GameSession(connect(port, timeout=24 * 3600))
@@ -426,9 +431,23 @@ def run(argv: list[str] | None = None) -> int:
                     page = s.cdp.evaluate(PAGE_SAMPLE_JS)
                 except CDPError:            # mid-reload: log the process memory anyway
                     page = None
-                warning = watch.heap_warning(watch.sample(page, s.metrics()))
-                if warning:
-                    print(time.strftime("%H:%M:%S"), warning)
+                row = watch.sample(page, s.metrics())
+                for warning in (watch.heap_warning(row), watch.leak_warning(row)):
+                    if warning:
+                        print(time.strftime("%H:%M:%S"), warning)
+            if st and st.get("glLost"):              # GPU reset: the GL caches are stale now
+                print(time.strftime("%H:%M:%S"), "WebGL context lost (a graphics driver reset?); "
+                      "reloading the game page.")
+                if watch:
+                    print("  ", watch.log.crash(None, event="WebGL context lost"))
+                if webgl in ("off", "failed"):
+                    s.cdp.call("Page.reload")
+                else:
+                    s.reload_with_webgl()
+                    webgl = "pending"
+                prev = None
+                time.sleep(5)
+                continue
             if st:
                 action, webgl = webgl_step(webgl, st.get("renderer"))
                 if action == "reload":
@@ -446,6 +465,8 @@ def run(argv: list[str] | None = None) -> int:
                 if msg:
                     print(time.strftime("%H:%M:%S"), "patched:", msg)
                     prev = None
+                if os.environ.get("IDLEON_PERF_DEBUG"):
+                    print(time.strftime("%H:%M:%S"), f"[debug] apply ran: page state {st!r} -> {bool(msg)}")
             elif a.stats and time.monotonic() - last_stats >= a.stats:
                 line, prev = s.stats(prev)
                 last_stats = time.monotonic()

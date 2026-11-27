@@ -44,7 +44,8 @@ EXIT_CODES = {
 }
 
 FIELDS = ["time", "scene", "menu", "menu2", "private_mb", "working_set_mb", "js_heap_used_mb",
-          "js_heap_total_mb", "dom_nodes", "canvases", "canvas_mpx", "actors", "js_heap_limit_mb"]
+          "js_heap_total_mb", "dom_nodes", "canvases", "canvas_mpx", "actors", "js_heap_limit_mb",
+          "attached_total", "attached_top", "swept", "gl_lost"]
 
 # One sample of the page. Plain Runtime.evaluate: compiled normally, runs every 10 s.
 PAGE_SAMPLE_JS = """(()=>{const w=window.frames[0];const s=w&&w.__idleonPerf;if(!s)return null;const e=s.eng;
@@ -52,7 +53,10 @@ const r={scene:null,menu:null,menu2:null,canvases:null,canvas_mpx:null,actors:nu
 js_heap_limit_mb:Math.round(w.performance.memory.jsHeapSizeLimit/2**20)};
 try{r.scene=e.scene&&e.scene.name}catch(_){}
 try{r.menu=e.getGameAttribute("MenuType");r.menu2=e.getGameAttribute("MenuType2")}catch(_){}
-try{let n=0;for(const it=e.allActors.iterator();it.hasNext();)if(it.next())n++;r.actors=n}catch(_){}
+try{let n=0,tot=0,top=null;for(const it=e.allActors.iterator();it.hasNext();){const a=it.next();if(!a)continue;n++;
+const k=a.attachedImages?a.attachedImages.length:0;tot+=k;if(!top||k>top[1])top=[a.typeID,k]}
+r.actors=n;r.attached_total=tot;r.attached_top=top&&top[0]+":"+top[1]}catch(_){}
+r.swept=w.__perfSweep?w.__perfSweep.removed:null;r.gl_lost=w.__perfGL?w.__perfGL.lost:null;
 const c=w.__perfCanvases;if(c){let n=0,px=0;const live=[];for(const ref of c.refs){const v=ref.deref();
 if(v){n++;px+=v.width*v.height;live.push(ref)}}c.refs=live;r.canvases=n;r.canvas_mpx=Math.round(px/1e4)/100}
 return r})()"""
@@ -163,10 +167,12 @@ class MemoryLog:
         with self.path.open("a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow([_cell(row.get(k)) for k in FIELDS])
 
-    def crash(self, exit_code: int | None) -> str:
-        """Append a crash report to crashes.log; return its first line (and the likely cause)."""
+    def crash(self, exit_code: int | None, event: str | None = None) -> str:
+        """Append a crash report to crashes.log; return its first line (and the likely cause).
+        ``event`` names something other than a renderer death (e.g. a lost WebGL context)."""
         last = self.rows[-1] if self.rows else {}
-        head = (f"{time.strftime('%Y-%m-%d %H:%M:%S')}  renderer crashed: {describe_exit(exit_code)}; "
+        what = event or f"renderer crashed: {describe_exit(exit_code)}"
+        head = (f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {what}; "
                 f"scene {last.get('scene')}, menu {last.get('menu')}/{last.get('menu2')}")
         why = diagnose(exit_code, self.rows)
         lines = [head] + ["  " + x for x in (why, summarize(self.rows)) if x]
@@ -236,6 +242,23 @@ class CrashWatch:
                "dom_nodes": metrics.get("Nodes")}
         self.log.add(row)
         return row
+
+    def leak_warning(self, row: dict, limit: int = 3000) -> str | None:
+        """A one-time warning (per actor type) when one actor holds ``limit``+ images: what the
+        spelunking leak looked like before the image sweep. Re-armed below half the limit."""
+        top = row.get("attached_top")
+        if not top or ":" not in str(top):
+            return None
+        kind, n = str(top).split(":", 1)
+        warned = self.__dict__.setdefault("_leak_warned", set())
+        if int(n) < limit // 2:
+            warned.discard(kind)
+        elif int(n) >= limit and kind not in warned:
+            warned.add(kind)
+            return (f"Actor type {kind} holds {int(n):,} images (scene {row.get('scene')}, menu "
+                    f"{row.get('menu')}/{row.get('menu2')}): possibly a new leak. Please report it "
+                    f"with the memory log.")
+        return None
 
     def heap_warning(self, row: dict) -> str | None:
         """A one-time warning when the JS heap passes 80% of its cap (re-armed below 70%)."""

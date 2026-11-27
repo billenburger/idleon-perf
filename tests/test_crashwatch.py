@@ -110,3 +110,22 @@ def test_heap_warning_fires_once_per_crossing(tmp_path, monkeypatch):
     assert w.heap_warning(row(900)) is None
     w.heap_warning(row(600))
     assert w.heap_warning(row(850))
+
+
+def test_leak_warning_fires_once_per_actor_type(tmp_path, monkeypatch):
+    w = make_watch(tmp_path, [1], monkeypatch)
+    row = lambda top: {"attached_top": top, "scene": "uAquaaTown", "menu": 0, "menu2": 82}  # noqa: E731
+    assert w.leak_warning(row("713:2500")) is None
+    assert "713 holds 3,100 images" in w.leak_warning(row("713:3100"))
+    assert w.leak_warning(row("713:9000")) is None
+    assert w.leak_warning(row("741:3500"))           # another type warns on its own
+    w.leak_warning(row("713:1000"))                  # dropped well below: re-armed
+    assert w.leak_warning(row("713:3200"))
+    assert w.leak_warning({"attached_top": None}) is None
+
+
+def test_crash_report_can_name_an_event(tmp_path):
+    log = MemoryLog(tmp_path)
+    log.add({"time": 1.7e9, "scene": "Spelunk", "private_mb": 900.0})
+    head = log.crash(None, event="WebGL context lost")
+    assert "WebGL context lost; scene Spelunk" in head and "renderer crashed" not in head
