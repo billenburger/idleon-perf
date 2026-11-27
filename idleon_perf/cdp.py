@@ -32,6 +32,28 @@ def page_ws_url(port: int) -> str | None:
     return None
 
 
+def browser_ws_url(port: int, host: str = "127.0.0.1") -> str | None:
+    """The browser target's websocket (SystemInfo, Target domains), or None if it's not up."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=2.0) as r:
+            return json.load(r).get("webSocketDebuggerUrl")
+    except OSError:
+        return None
+
+
+def renderer_pids(port: int) -> list[int]:
+    """PIDs of the browser's renderer processes (the game page lives in one)."""
+    url = browser_ws_url(port)
+    if not url:
+        return []
+    c = CDP(url, timeout=5.0)
+    try:
+        info = c.call("SystemInfo.getProcessInfo")["processInfo"]
+    finally:
+        c.close()
+    return [p["id"] for p in info if p.get("type") == "renderer"]
+
+
 def encode_frame(payload: bytes, mask: bytes) -> bytes:
     """Encode one masked, final text frame (clients must mask, RFC 6455 5.3)."""
     n = len(payload)

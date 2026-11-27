@@ -53,6 +53,23 @@
   }
   eng.__perfStats = eng.__perfStats || { frames: 0 };
 
+  // 4. Crash watch: remember every canvas the game creates from here on, weakly (no canvas is
+  //    kept alive by this), so the launcher's memory log can count the live ones and their
+  //    pixels. OpenFL's Canvas 2D path makes a canvas per text field and vector shape.
+  if (!self.__perfCanvases && typeof WeakRef === 'function') {
+    const C = self.__perfCanvases = { refs: [], next: 1024 };
+    const doc = document, origCreate = doc.createElement;
+    doc.createElement = function (tag, opts) {
+      const el = origCreate.call(this, tag, opts);
+      if (el instanceof HTMLCanvasElement) {
+        C.refs.push(new WeakRef(el));
+        // prune dead refs here too, so the list can't grow without the launcher sampling it
+        if (C.refs.length >= C.next) { C.refs = C.refs.filter(r => r.deref()); C.next = 2 * C.refs.length + 1024; }
+      }
+      return el;
+    };
+  }
+
   const win = eng.root.stage.window;
   self.__idleonPerf = { version: args.version, eng: eng, fps: args.fps, recycle: !!P.__perfRecycle,
                         renderer: win.context && win.context.type };

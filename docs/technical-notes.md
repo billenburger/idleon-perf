@@ -306,6 +306,38 @@ on its own. `idleon_perf/patches.js` indexes timers per actor and marks them
 timers never ran again in the original either). A/B on the same drop pile:
 3.1 -> 3.8 and 2.6 -> 3.5 fps (+25-35%); timer counts identical either way.
 
+### White screens: crash watch (added 2026-11-27)
+
+Players hit white screens in the grid minigames (spelunking, sushi, sneaking)
+deep into the game: the renderer process dies, Electron's main process lives
+on, Ctrl+R recovers. The client has crash reporting off (no dumps) and
+Windows logs nothing, so the cause is unknown. `idleon_perf/crashwatch.py`:
+
+- holds a handle to the renderer (PID from the browser target's
+  `SystemInfo.getProcessInfo`); `GetExitCodeProcess` after it dies names the
+  cause (0xE0000008 = Chromium OOM, 0xC0000005 = access violation, ...);
+- every 10 s logs private/working-set MB, JS heap, DOM nodes, live canvases
+  and their megapixels (patches.js tracks every `createElement('canvas')`
+  through a WeakRef), actors, scene and `MenuType`/`MenuType2`;
+- on a crash writes `crashes.log` (exit code, scene, leak-vs-spike summary,
+  last 30 samples) and reloads.
+
+Found while testing with `Page.crash` (exit 0x80000003, Chromium's
+IMMEDIATE_CRASH): **a crashed page leaves the debugging port** (`/json/list`
+and `Target.getTargets` are both empty), so there is nothing to send
+`Page.reload` to. The launcher instead posts Ctrl+R to the window: plain
+posted WM_KEYDOWNs did nothing (Chromium reads Ctrl from the thread's
+keyboard state), so it attaches to the window's input thread and sets Ctrl
+down there with `SetKeyboardState` for the half second the keys are handled.
+No focus change, no real input. Verified live twice: crash to WebGL back in
+~25 s (two reloads: the Ctrl+R, then the WebGL reload), stats resume. A
+reload lands on character select. A normal reload (the WebGL one) keeps the
+renderer alive, so it isn't counted as a crash. After a reload the
+Performance domain can come back off; `GameSession.metrics()` re-enables it.
+
+Next: wait for real crash data (a `crashes.log` from a player), then heap
+snapshots in the scene it names.
+
 ## How idleon-perf works
 
 1. Starts `LegendsOfIdleon.exe` with `--remote-debugging-port=9222
@@ -316,8 +348,8 @@ timers never ran again in the original either). A/B on the same drop pile:
    by a structural regex (`ENGINE_ANCHOR`; refuses to guess if a game update
    changes it), pauses there once for a few ms and runs `idleon_perf/patches.js`
    with `this` = the engine (it isn't reachable from `window`).
-3. Watches every 5 s; re-applies after a page reload (Ctrl+R). Exits when
-   the game closes. Nothing on disk is changed.
+3. Watches every second; re-applies after a page reload (Ctrl+R), and runs
+   the crash watch above. Exits when the game closes. Nothing on disk is changed.
 
 Don't wrap the iframe's `requestAnimationFrame` to cap the frame rate: a
 first attempt doing that froze drawing for ~12 s. Use Lime's `framePeriod`.

@@ -72,6 +72,9 @@ To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 --no-recycle-patch    skip the timer fix
 --no-summoning-cache  leave the summoning battle unpatched
 --stats N             print fps / main-thread load / actor counts every N seconds
+--no-auto-reload      log white-screen crashes but don't reload the game yourself
+--no-crash-watch      no memory log, crash report or reload
+--log-dir PATH        where the logs go (default .\idleon-perf-logs)
 --exe PATH            path to LegendsOfIdleon.exe if it isn't found through Steam
 --port N              debugging port (default 9222)
 --js-flags FLAGS      V8 flags for the launch (default --max-old-space-size=12288,
@@ -81,6 +84,28 @@ To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 
 When `idleon-perf` starts the game, your Steam launch options for Idleon are
 not used. Pass them with `--js-flags` / `--chrome-arg` instead.
+
+## White screens (crash watch)
+
+Some players get a white game screen in grid minigames (spelunking, sushi,
+sneaking) deep into the game. That is the game's page process crashing; the
+window stays open and Ctrl+R brings the game back. The cause isn't known yet,
+so while `idleon-perf` runs it:
+
+- logs the page's memory every 10 s to `idleon-perf-logs\memory-*.csv` (process
+  memory, JS heap, live canvases, actors, the current scene and menu; the 20
+  newest runs are kept);
+- when the page crashes, writes `idleon-perf-logs\crashes.log`: why it ended
+  (out of memory or a real crash, from the process exit code), where you were,
+  and the last few minutes of memory, which tell a slow leak from a sudden spike;
+- reloads the game by pressing Ctrl+R in its window for you (without taking
+  focus or touching your keyboard), then re-applies the patches. You land on
+  character select, as with any reload.
+
+If you get a white screen, please open an issue and attach `crashes.log` and
+the `memory-*.csv` from that run. The folder is created where you start
+`idleon-perf`. `--no-auto-reload` keeps the logs but leaves the reload to you;
+`--no-crash-watch` turns all of it off.
 
 ## Safety
 

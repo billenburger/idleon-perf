@@ -25,12 +25,14 @@ import time
 from pathlib import Path
 
 if __package__:   # `python -m idleon_perf.launcher`, the console script, or the standalone idleon_perf package
-    from .cdp import CDP, CDPError, page_ws_url
+    from .cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids
+    from .crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r
 else:             # run as a plain script
     sys.path.insert(0, str(Path(__file__).parent.parent))
-    from idleon_perf.cdp import CDP, CDPError, page_ws_url  # noqa: E402
+    from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
+    from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 6
+VERSION = 7
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -245,6 +247,14 @@ class GameSession:
         line, col, expr = build_webgl_expr(self.game_source())
         return self.eval_at(line, col, expr, timeout=60, reload=True)
 
+    def metrics(self) -> dict:
+        """Performance metrics. A reload can leave the domain off (no metrics): turn it back on."""
+        m = {x["name"]: x["value"] for x in self.cdp.call("Performance.getMetrics")["metrics"]}
+        if "TaskDuration" not in m:
+            self.cdp.call("Performance.enable")
+            m = {x["name"]: x["value"] for x in self.cdp.call("Performance.getMetrics")["metrics"]}
+        return m
+
     def stats(self, prev: dict | None) -> tuple[str, dict]:
         now = self.cdp.evaluate(
             "(()=>{const s=window.frames[0].__idleonPerf;if(!s)return null;const e=s.eng;"
@@ -252,9 +262,9 @@ class GameSession:
             "if(!a)continue;n++;c[a.typeID]=(c[a.typeID]||0)+1}"
             "return {t:performance.now(),frames:e.__perfStats.frames,actors:n,drops:c[44]||0,"
             "timers:e.tasks.length}})()")
-        m = {x["name"]: x["value"] for x in self.cdp.call("Performance.getMetrics")["metrics"]}
-        cur = {**(now or {}), "task": m["TaskDuration"], "ts": m["Timestamp"]}
-        if not prev or not now or "frames" not in prev:
+        m = self.metrics()
+        cur = {**(now or {}), "task": m.get("TaskDuration"), "ts": m.get("Timestamp")}
+        if not prev or not now or "frames" not in prev or None in (cur["task"], prev["task"]):
             return "", cur
         dt = (cur["t"] - prev["t"]) / 1000
         fps = (cur["frames"] - prev["frames"]) / dt if dt > 0 else 0
@@ -271,6 +281,32 @@ def connect(port: int, timeout: float) -> CDP:
             return CDP(url)
         time.sleep(1)
     raise TimeoutError(f"no game page on 127.0.0.1:{port} after {timeout:.0f}s")
+
+
+def recover(s: GameSession, port: int) -> GameSession:
+    """Reload the page after a renderer crash and return a session on it. A crashed page leaves
+    the debugging port, so press Ctrl+R in the game window; the main loop then re-applies the
+    patches (and the WebGL reload). Falls back to asking the player."""
+    s.cdp.close()
+    for attempt in range(2):
+        time.sleep(2)
+        if not post_ctrl_r():
+            break
+        try:
+            new = GameSession(connect(port, timeout=20))
+            break
+        except TimeoutError:
+            continue
+    else:
+        new = None
+    if new is None:
+        print("   Couldn't reload the game by itself; press Ctrl+R in the game window.")
+        new = GameSession(connect(port, timeout=24 * 3600))
+    else:
+        print(time.strftime("%H:%M:%S"), "reloaded the game page; re-applying patches...")
+    new._script = s._script                      # same N.js; saves re-reading 10 MB of source
+    new.cdp.call("Performance.enable")
+    return new
 
 
 def game_running() -> bool:
@@ -297,6 +333,12 @@ def run(argv: list[str] | None = None) -> int:
                     help="leave the summoning battle unpatched: no stat lookup cache or hit-check"
                          " fast path (see idleon_perf/summoning*.js)")
     ap.add_argument("--stats", type=float, default=0, metavar="SECONDS", help="print stats every N seconds")
+    ap.add_argument("--no-crash-watch", action="store_true",
+                    help="don't log memory, record white-screen crashes or reload after them")
+    ap.add_argument("--no-auto-reload", action="store_true",
+                    help="record white-screen crashes but don't reload the page (press Ctrl+R yourself)")
+    ap.add_argument("--log-dir", type=Path, default=Path("idleon-perf-logs"),
+                    help="where the memory logs and crashes.log go (default: ./idleon-perf-logs)")
     ap.add_argument("--port", type=int, default=9222)
     ap.add_argument("--js-flags", default="--max-old-space-size=12288",
                     help="V8 flags passed on launch (default matches the usual Steam launch option)")
@@ -321,17 +363,57 @@ def run(argv: list[str] | None = None) -> int:
         print(f"Starting {exe}")
         subprocess.Popen(launch_args(exe, a.port, a.js_flags, a.chrome_arg), cwd=str(exe.parent))
 
-    cdp = connect(a.port, timeout=90)
-    s = GameSession(cdp)
-    cdp.call("Performance.enable")
+    s = GameSession(connect(a.port, timeout=90))
+    s.cdp.call("Performance.enable")
     print("Debugging port open on 127.0.0.1 - local programs can control the game while this runs.")
+
+    watch = None
+    if not a.no_crash_watch:
+        watch = CrashWatch(a.log_dir, lambda: renderer_pids(a.port))
+        watch.attach()
+        print(f"Crash watch on: memory log {watch.log.path.resolve()}")
 
     prev = None
     last_stats = 0.0
     webgl = "off" if a.canvas else "untried"
     try:
         while True:
-            st = s.state()
+            if watch:
+                code = watch.check()
+                if code is not None:
+                    time.sleep(1)            # a closing game takes its renderer down first
+                    if not browser_ws_url(a.port):
+                        print("The game closed. Exiting.")
+                        return 0
+                    if code == 0:            # replaced by a new renderer, not a crash
+                        watch.attach()
+                        continue
+                    print(time.strftime("%H:%M:%S"), watch.log.crash(code))
+                    print(f"   report: {(watch.log.dir / 'crashes.log').resolve()}")
+                    if a.no_auto_reload:
+                        print("   Press Ctrl+R in the game window to reload it.")
+                        s.cdp.close()
+                        script, s = s._script, GameSession(connect(a.port, timeout=24 * 3600))
+                        s._script = script
+                        s.cdp.call("Performance.enable")
+                    else:
+                        s = recover(s, a.port)
+                    while watch.attach() is None:
+                        time.sleep(2)
+                    prev = None
+                    continue
+            try:
+                st = s.state()
+            except (CDPError, OSError):
+                if watch and watch.proc and not watch.proc.alive():
+                    continue                 # the renderer died mid-call: handled above
+                raise
+            if watch and st and watch.due():
+                try:
+                    page = s.cdp.evaluate(PAGE_SAMPLE_JS)
+                except CDPError:            # mid-reload: log the process memory anyway
+                    page = None
+                watch.sample(page, s.metrics())
             if st:
                 action, webgl = webgl_step(webgl, st.get("renderer"))
                 if action == "reload":
@@ -351,9 +433,10 @@ def run(argv: list[str] | None = None) -> int:
             elif a.stats and time.monotonic() - last_stats >= a.stats:
                 line, prev = s.stats(prev)
                 last_stats = time.monotonic()
+                mem = watch.memory_mb() if watch else None
                 if line:
-                    print(time.strftime("%H:%M:%S"), line)
-            time.sleep(1 if a.stats else 5)
+                    print(time.strftime("%H:%M:%S"), line + (f"  renderer {mem[0]:.0f} MB" if mem else ""))
+            time.sleep(1 if a.stats or watch else 5)
     except (CDPError, ConnectionError, OSError) as e:
         print(f"Game connection closed ({e}). Exiting.")
         return 0
