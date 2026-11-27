@@ -1,9 +1,10 @@
 """idleon-perf: start the Idleon Steam client with performance patches, and keep them applied.
 
-    idleon-perf                 start (or attach to) the game, cap drawing at 60 fps, patch the engine
+    idleon-perf                 start (or attach to) the game, cap drawing at 60 fps, patch the engine,
+                                and draw with OpenFL's WebGL renderer + sprite batching (reloads the
+                                page once; if WebGL can't start, the game stays on Canvas 2D)
+    idleon-perf --canvas        keep the game's own Canvas 2D renderer
     idleon-perf --fps 120       different cap (0 = the game's default: every monitor refresh)
-    idleon-perf --webgl         EXPERIMENTAL: draw with OpenFL's WebGL renderer, sprite batching
-                                and a GL state cache (reloads the page)
     idleon-perf --stats 10      also print fps / CPU / actor counts every 10 s
 
 Nothing on disk is modified: the game is launched with Chrome's remote-debugging port (bound to
@@ -29,7 +30,7 @@ else:             # run as a plain script
     sys.path.insert(0, str(Path(__file__).parent.parent))
     from idleon_perf.cdp import CDP, CDPError, page_ws_url  # noqa: E402
 
-VERSION = 5
+VERSION = 6
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -92,7 +93,7 @@ def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry:
     (stat lookup cache, battle hit-check fast path)."""
     args = json.dumps({"fps": fps, "recycle": recycle, "version": VERSION})
     parts = [PATCH_JS.read_text(encoding="utf-8").replace("__ARGS__", args)]
-    if gl_cache:   # only when the stage actually renders through WebGL (see --webgl)
+    if gl_cache:   # only when the stage actually renders through WebGL
         gl = GLCACHE_JS.read_text(encoding="utf-8").replace("__GL__", "this.root.stage.context3D.gl")
         parts.append(f"(this.root.stage.context3D ? {gl} : 'canvas renderer: no gl cache')")
     if registry and batch:   # batch.js checks for a WebGL stage itself
@@ -100,6 +101,22 @@ def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry:
     if registry and summoning:
         parts += [SUMMONING_JS.read_text(encoding="utf-8"), SUMMONING_DRAW_JS.read_text(encoding="utf-8")]
     return "[\n" + ",\n".join(compiled_at_global(p, registry) for p in parts) + "\n].join('; ')"
+
+
+def webgl_step(attempt: str, renderer: str | None) -> tuple[str, str]:
+    """Decide what to do about the WebGL renderer, given the patched page's ``renderer``.
+
+    ``attempt`` is "off" (--canvas), "untried", "pending" (a WebGL reload was just made), "ok" or
+    "failed". Returns (action, new attempt) with action "reload", "failed" or "none". If WebGL
+    can't start, Lime falls back to Canvas 2D by itself; this keeps the launcher from reloading
+    the page forever after that. A Ctrl+R after WebGL worked gets the WebGL reload again."""
+    if attempt in ("off", "failed"):
+        return "none", attempt
+    if renderer == "webgl":
+        return "none", "ok"
+    if attempt == "pending":
+        return "failed", "failed"
+    return "reload", "pending"
 
 
 def class_registry(source: str) -> str:
@@ -266,14 +283,15 @@ def run(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="idleon-perf", description=__doc__.split("\n\n")[0])
     ap.add_argument("--fps", type=float, default=60, help="draw-rate cap; 0 = game default (default 60)")
     ap.add_argument("--no-recycle-patch", action="store_true", help="skip the Engine.recycleActor patch")
-    ap.add_argument("--webgl", action="store_true",
-                    help="EXPERIMENTAL: GPU (WebGL) renderer instead of Canvas 2D; reloads the page")
+    ap.add_argument("--canvas", action="store_true",
+                    help="keep the game's own Canvas 2D renderer (no WebGL, batching or GL cache)")
+    ap.add_argument("--webgl", action="store_true", help=argparse.SUPPRESS)   # the default since 0.6
     ap.add_argument("--no-gl-cache", action="store_true",
-                    help="with --webgl, don't filter redundant WebGL calls")
+                    help="don't filter redundant WebGL calls")
     ap.add_argument("--no-batch", action="store_true",
-                    help="with --webgl, draw each sprite separately (OpenFL's own path)")
+                    help="draw each sprite separately (OpenFL's own WebGL path)")
     ap.add_argument("--atlas", action="store_true",
-                    help="with --webgl, EXPERIMENTAL: pack small sprite textures into shared pages "
+                    help="EXPERIMENTAL: pack small sprite textures into shared pages "
                          "(~4 draws/frame, but no measured gain over batching alone)")
     ap.add_argument("--no-summoning-cache", action="store_true",
                     help="leave the summoning battle unpatched: no stat lookup cache or hit-check"
@@ -310,14 +328,20 @@ def run(argv: list[str] | None = None) -> int:
 
     prev = None
     last_stats = 0.0
+    webgl = "off" if a.canvas else "untried"
     try:
         while True:
             st = s.state()
-            if a.webgl and st and st.get("renderer") != "webgl":
-                print(time.strftime("%H:%M:%S"), "reloading the game page with the WebGL renderer...")
-                print("  ", s.reload_with_webgl())
-                time.sleep(5)
-                continue
+            if st:
+                action, webgl = webgl_step(webgl, st.get("renderer"))
+                if action == "reload":
+                    print(time.strftime("%H:%M:%S"), "reloading the game page with the WebGL renderer...")
+                    print("  ", s.reload_with_webgl())
+                    time.sleep(5)
+                    continue
+                if action == "failed":
+                    print(time.strftime("%H:%M:%S"), "WebGL didn't start on this PC; the game is drawing "
+                          "with Canvas 2D (the other patches still apply). Use --canvas to skip the attempt.")
             if not st or st.get("version") != VERSION or st.get("fps") != a.fps:
                 msg = s.apply(a.fps, recycle, not a.no_gl_cache,   # None until the engine runs
                               not a.no_batch, a.atlas, not a.no_summoning_cache)

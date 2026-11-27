@@ -18,9 +18,9 @@ Unofficial; not affiliated with or endorsed by Lavaflame2. Use at your own risk.
 | **Timer fix** (`Engine.recycleActor`) | on | Removing an actor scanned *every* pending timer. With a big pile of item drops that was 14% of the CPU; indexing timers per actor gave +25-35% fps on that pile. |
 | **Summoning: stat lookup cache** | on | The battle looks up every unit's speed in a 52 KB if-chain, 100 times a second. Caching it per logic step: ~15% less main-thread time in busy fights. |
 | **Summoning: hit-check fast path** | on | Every few steps, each unit is checked against every enemy. Skipping enemies that are provably out of reach about halves the summoning draw step at 100-380 units. |
-| **WebGL renderer** (`--webgl`) | off, **experimental** | The game draws with Canvas 2D. This turns on OpenFL's WebGL renderer, which the build compiled out. |
-| ↳ sprite batching | with `--webgl` | Draws a busy map in ~25 draw calls instead of 400+: **-35% main-thread time per frame** on a busy combat map (5.75 vs 8.81 ms). |
-| ↳ GL call cache | with `--webgl` | Drops redundant WebGL state calls. No measurable effect alongside batching; it helps if batching is off. |
+| **WebGL renderer** | on (`--canvas` turns it off) | The game draws with Canvas 2D. This turns on OpenFL's GPU renderer, which the build compiled out: ~17% cheaper than Canvas before batching. If WebGL can't start on your PC, the game stays on Canvas 2D and the other patches still apply. |
+| ↳ sprite batching | with WebGL | Draws a busy map in ~25 draw calls instead of 400+: **-35% main-thread time per frame** on a busy combat map (5.75 vs 8.81 ms). |
+| ↳ GL call cache | with WebGL | Drops redundant WebGL state calls. No measurable effect alongside batching; it helps if batching is off. |
 | ↳ texture atlas (`--atlas`) | off, experimental | ~4 draws a frame, but no measured gain over batching. |
 
 The summoning patches pick the same results as the game's own code; they only
@@ -49,14 +49,15 @@ full measurements are in [docs/technical-notes.md](docs/technical-notes.md).
 3. Leave the window open while you play. It re-applies the patches if the
    page reloads (Ctrl+R) and exits when the game closes.
 
-To try the faster WebGL drawing:
+The first time it patches the game it reloads the page once, to switch drawing
+to WebGL. If something looks wrong (a missing or dim sprite, a blank menu),
+close the game and start it with the game's own renderer:
 
 ```
-py -m idleon_perf --webgl
+py -m idleon_perf --canvas
 ```
 
-If something looks wrong under `--webgl` (a missing or dim sprite, a blank
-menu), close the game and start it again without `--webgl`.
+(or `idleon-perf.bat --canvas`), and please open an issue describing what you saw.
 
 To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 
@@ -64,10 +65,10 @@ To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 
 ```
 --fps N               draw-rate cap; 0 = the game's default (every monitor refresh). Default 60
---webgl               EXPERIMENTAL: WebGL renderer + sprite batching + GL call cache
---no-batch            with --webgl, draw each sprite separately (OpenFL's own path)
---no-gl-cache         with --webgl, don't filter redundant WebGL calls
---atlas               with --webgl, EXPERIMENTAL texture atlas
+--canvas              keep the game's Canvas 2D renderer (no WebGL, batching or GL call cache)
+--no-batch            draw each sprite separately (OpenFL's own WebGL path)
+--no-gl-cache         don't filter redundant WebGL calls
+--atlas               EXPERIMENTAL texture atlas (no measured gain over batching)
 --no-recycle-patch    skip the timer fix
 --no-summoning-cache  leave the summoning battle unpatched
 --stats N             print fps / main-thread load / actor counts every N seconds

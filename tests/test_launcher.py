@@ -8,7 +8,8 @@ import pytest
 
 from idleon_perf.cdp import decode_frame, encode_frame
 from idleon_perf.launcher import (ENGINE_ANCHOR, build_patch_expr, build_webgl_expr, class_registry,
-                           compiled_at_global, find_anchor, launch_args, library_dirs, utf16_position)
+                           compiled_at_global, find_anchor, launch_args, library_dirs,
+                           utf16_position, webgl_step)
 
 # A trimmed copy of the real minified Stencyl Engine.onUpdate (2026-11 build).
 ENGINE_SNIPPET = ('x={},foo:function(){},onUpdate:function(e){var t=(e=ib.getTimer())-this.lastTime;'
@@ -95,6 +96,16 @@ def test_patches_are_compiled_at_global_scope():
     assert body.startswith("(function (__CLASSES__, __RESOLVE__) { return (\n")
     assert body.endswith("\n) })")                     # a leading // comment can't swallow the return
     assert "undefined, function" in compiled_at_global("1", None)
+
+
+def test_webgl_reload_happens_once_and_falls_back_to_canvas():
+    assert webgl_step("untried", "canvas") == ("reload", "pending")
+    assert webgl_step("pending", "webgl") == ("none", "ok")
+    assert webgl_step("ok", "canvas") == ("reload", "pending")      # a Ctrl+R after it worked
+    # WebGL couldn't start: Lime drew with Canvas 2D; say so once and never reload again
+    assert webgl_step("pending", "canvas") == ("failed", "failed")
+    assert webgl_step("failed", "canvas") == ("none", "failed")
+    assert webgl_step("off", "canvas") == ("none", "off")            # --canvas
 
 
 def test_class_registry_finds_the_minified_name():

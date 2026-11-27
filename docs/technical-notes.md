@@ -12,7 +12,8 @@ Steam client. Tool: `idleon-perf` (`idleon_perf/launcher.py`).
   `distBuild/static/game/N.js`, running in an iframe on a 960x540 canvas.
 - **Renderer: Canvas 2D by default.** The Lime window config has
   `context.type:null`, so Lime never tries WebGL. See "WebGL renderer" below
-  for how `idleon-perf --webgl` turns OpenFL's GPU renderer back on.
+  for how `idleon-perf` turns OpenFL's GPU renderer back on (the default
+  since VERSION 6; `--canvas` keeps Canvas 2D).
 - **Game logic is single-threaded JavaScript on a fixed 10 ms step**
   (Stencyl `Engine.postUpdate`: `while (acc > STEP_SIZE) update(10)`, frame
   delta capped at 200 ms). Drawing happens once per frame. So the frame
@@ -52,6 +53,14 @@ main thread. Keep the default. (`idleon-perf --chrome-arg=...` runs such
 A/Bs.)
 
 ### WebGL renderer (`--webgl`, 2026-11-27)
+
+**Default since VERSION 6** (`--canvas` opts out; `--webgl` is still
+accepted). If WebGL can't start, Lime falls back to a Canvas 2D context by
+itself, and the restored `__createRenderer` hands any non-GL context type to
+the original method. The launcher reloads into WebGL once. If the patched page
+still reports `renderer=canvas` after that reload, it says so and stops
+(`webgl_step`); before this it would have reloaded every few seconds forever.
+A Ctrl+R after WebGL worked gets the WebGL reload again.
 
 Forcing `type:"webgl"` alone gives a black screen: the game is built with
 OpenFL's `canvas` define, which compiles the OPENGL/WEBGL case out of
