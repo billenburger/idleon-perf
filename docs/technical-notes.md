@@ -335,8 +335,48 @@ reload lands on character select. A normal reload (the WebGL one) keeps the
 renderer alive, so it isn't counted as a crash. After a reload the
 Performance domain can come back off; `GameSession.metrics()` re-enables it.
 
-Next: wait for real crash data (a `crashes.log` from a player), then heap
-snapshots in the scene it names.
+#### Crash tests (2026-11-27): what kills the page, and the code it leaves
+
+Each test ran in the live game page at character select (script: push one
+resource until the renderer dies, polling every second):
+
+| Test | Died at | Exit code |
+|---|---|---|
+| JS heap: small objects, ~40 MB/tick | +3.8 GB after ~10 s of GC stall (heap cap 3,586 MB) | `0xFFFF7003` |
+| Array pushed forever | ~110-130M elements, process only 2.7 GB | `0xFFFF7003` |
+| 2048x2048 2D canvases (16 MB each, pixels touched) | 904 canvases, renderer at ~16 GB, 4 fps first | `0x00001B64` |
+| `Map` past 2^24 entries | didn't die: a RangeError at exactly 16,777,216 | - |
+| `Page.crash` (debugger) | at once | `0x80000003` |
+
+- **The JS heap is capped at ~3.5 GB.** `performance.memory.jsHeapSizeLimit`
+  reads 3,586 MB although the renderer's command line has
+  `--js-flags=--max-old-space-size=12288` (pointer compression in this V8
+  build caps the heap near 4 GB). The common Steam launch option does
+  nothing past that, and the heap test filled the cap and died.
+- **0xFFFF7003 is crashpad's "not connected to handler"**: crash reporting
+  is off, so every V8 fatal error (heap OOM *and* the array size limit)
+  exits with the same code. The crash report tells them apart from the
+  samples (`diagnose`): heap near the cap, or memory climbing >1 GB/min,
+  means OOM; otherwise a runaway array/string.
+- Native memory (canvases, images) has a far higher ceiling (~16 GB here)
+  and slows the game to a crawl first, so it is the least likely silent cause.
+- A Map/Set at its size limit throws instead of crashing: in the game that
+  would stop its loop (a frozen game), not white-screen it.
+- `performance.memory` in the page is coarse (stuck at 159 MB through the
+  heap test); the CSV uses `Performance.getMetrics` instead.
+
+The launcher warns once when the JS heap passes 80% of the cap.
+
+Recovery found two snags while testing: the launcher exited when the page
+stalled in GC (a timed-out status call; now it keeps waiting while the
+renderer is alive), and posted Ctrl+R does nothing while the game isn't the
+active window (Electron only runs the shortcut for an active window), so
+`post_ctrl_r` sends WM_ACTIVATE/WM_SETFOCUS first and the inverse after.
+The launcher, started on an already white-screened game, now reloads it.
+
+Next: a real crash. Its report says which of the two V8 causes it was;
+then heap snapshots (OOM) or a search for the growing array in that
+minigame's code (size limit).
 
 ## How idleon-perf works
 

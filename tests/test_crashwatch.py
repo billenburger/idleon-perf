@@ -1,7 +1,7 @@
 """Crash watch: exit-code naming, the leak/spike summary, the logs, and renderer tracking."""
 import csv
 
-from idleon_perf.crashwatch import STILL_ACTIVE, CrashWatch, MemoryLog, describe_exit, summarize
+from idleon_perf.crashwatch import STILL_ACTIVE, V8_FATAL, CrashWatch, MemoryLog, describe_exit, diagnose, summarize
 
 
 def test_describe_exit_names_known_codes():
@@ -88,3 +88,25 @@ def test_crash_watch_sample_combines_page_and_process(tmp_path, monkeypatch):
     assert row["private_mb"] == 123.0 and row["js_heap_used_mb"] == 1024.0
     assert row["scene"] == "Spelunk" and row["dom_nodes"] == 40
     assert not w.due()
+
+
+def test_diagnose_tells_heap_exhaustion_from_a_size_limit():
+    full = [{"time": 0.0, "private_mb": 4000.0, "js_heap_used_mb": 3000.0, "js_heap_limit_mb": 3586}]
+    calm = [{"time": t, "private_mb": 1500.0, "js_heap_used_mb": 160.0, "js_heap_limit_mb": 3586}
+            for t in (0.0, 10.0)]
+    climbing = [{"time": 10.0 * i, "private_mb": 1500.0 + 400 * i, "js_heap_used_mb": 160.0,
+                 "js_heap_limit_mb": 3586} for i in range(4)]
+    assert "out of JS memory" in diagnose(V8_FATAL, full)
+    assert "size limit" in diagnose(V8_FATAL, calm)
+    assert "climbing fast" in diagnose(V8_FATAL, climbing)
+    assert diagnose(0x1B64, full) is None
+
+
+def test_heap_warning_fires_once_per_crossing(tmp_path, monkeypatch):
+    w = make_watch(tmp_path, [1], monkeypatch)
+    row = lambda used: {"js_heap_used_mb": used, "js_heap_limit_mb": 1000}  # noqa: E731
+    assert w.heap_warning(row(500)) is None
+    assert "800 of 1000 MB" in w.heap_warning(row(800))
+    assert w.heap_warning(row(900)) is None
+    w.heap_warning(row(600))
+    assert w.heap_warning(row(850))

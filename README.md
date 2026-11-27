@@ -102,6 +102,12 @@ so while `idleon-perf` runs it:
   focus or touching your keyboard), then re-applies the patches. You land on
   character select, as with any reload.
 
+We crashed the page on purpose every way we could think of. Two causes look
+likely for a real white screen: running out of JavaScript memory, which is
+capped at about **3.5 GB** whatever `--max-old-space-size` says, or an array
+in the game's code growing past its size limit. The crash report says which
+it was. The launcher also warns when JavaScript memory passes 80% of the cap.
+
 If you get a white screen, please open an issue and attach `crashes.log` and
 the `memory-*.csv` from that run. The folder is created where you start
 `idleon-perf`. `--no-auto-reload` keeps the logs but leaves the reload to you;

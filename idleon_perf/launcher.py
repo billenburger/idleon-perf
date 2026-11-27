@@ -351,6 +351,10 @@ def run(argv: list[str] | None = None) -> int:
 
     if page_ws_url(a.port):
         print(f"Attaching to the running game on port {a.port}.")
+    elif browser_ws_url(a.port):
+        print("The game is running but its page is gone (a white screen?). Reloading it.")
+        if not post_ctrl_r():
+            print("Couldn't find the game window; press Ctrl+R in it.")
     elif game_running():
         print("Idleon is running without the debugging port. Close it, then run idleon-perf again "
               "(it starts the game itself).")
@@ -405,15 +409,17 @@ def run(argv: list[str] | None = None) -> int:
             try:
                 st = s.state()
             except (CDPError, OSError):
-                if watch and watch.proc and not watch.proc.alive():
-                    continue                 # the renderer died mid-call: handled above
+                if watch and watch.proc:     # died mid-call (handled above next pass), or
+                    continue                 # busy: a page near its memory limit stalls in GC
                 raise
             if watch and st and watch.due():
                 try:
                     page = s.cdp.evaluate(PAGE_SAMPLE_JS)
                 except CDPError:            # mid-reload: log the process memory anyway
                     page = None
-                watch.sample(page, s.metrics())
+                warning = watch.heap_warning(watch.sample(page, s.metrics()))
+                if warning:
+                    print(time.strftime("%H:%M:%S"), warning)
             if st:
                 action, webgl = webgl_step(webgl, st.get("renderer"))
                 if action == "reload":

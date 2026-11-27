@@ -22,13 +22,19 @@ from pathlib import Path
 
 STILL_ACTIVE = 0x103
 
-# Chromium / Windows process exit codes worth naming (base/process/kill.h, ntstatus.h)
+# Renderer exit codes. The first three were measured on this client (Electron 11) by crashing
+# the page on purpose (docs/technical-notes.md, "Crash tests"); the rest are standard
+# Windows/Chromium codes. Crash reporting is off in this client, so a V8 fatal error doesn't
+# end with its own code: the crash handler exits with crashpad's "no handler" code instead.
+V8_FATAL = 0xFFFF7003
 EXIT_CODES = {
     0: "exited normally",
     STILL_ACTIVE: "still running",
+    V8_FATAL: "JavaScript fatal error: out of JS memory, or an array/string past V8's size limit",
+    0x00001B64: "the page ran out of native memory (images/canvases; measured at ~16 GB)",
+    0x80000003: "Chromium crashed itself on purpose (debugger Page.crash or a failed CHECK)",
     0xE0000008: "out of memory (Chromium's OOM exception)",
     0xC0000005: "access violation (a Chromium/GPU driver crash)",
-    0x80000003: "breakpoint: Chromium crashed itself on purpose (a failed CHECK, often out of memory in V8 or Skia)",
     0xC00000FD: "stack overflow",
     0xC0000409: "fast fail / stack buffer overrun (a Chromium security check)",
     0xC000001D: "illegal instruction (Chromium's IMMEDIATE_CRASH)",
@@ -38,11 +44,12 @@ EXIT_CODES = {
 }
 
 FIELDS = ["time", "scene", "menu", "menu2", "private_mb", "working_set_mb", "js_heap_used_mb",
-          "js_heap_total_mb", "dom_nodes", "canvases", "canvas_mpx", "actors"]
+          "js_heap_total_mb", "dom_nodes", "canvases", "canvas_mpx", "actors", "js_heap_limit_mb"]
 
 # One sample of the page. Plain Runtime.evaluate: compiled normally, runs every 10 s.
 PAGE_SAMPLE_JS = """(()=>{const w=window.frames[0];const s=w&&w.__idleonPerf;if(!s)return null;const e=s.eng;
-const r={scene:null,menu:null,menu2:null,canvases:null,canvas_mpx:null,actors:null};
+const r={scene:null,menu:null,menu2:null,canvases:null,canvas_mpx:null,actors:null,
+js_heap_limit_mb:Math.round(w.performance.memory.jsHeapSizeLimit/2**20)};
 try{r.scene=e.scene&&e.scene.name}catch(_){}
 try{r.menu=e.getGameAttribute("MenuType");r.menu2=e.getGameAttribute("MenuType2")}catch(_){}
 try{let n=0;for(const it=e.allActors.iterator();it.hasNext();)if(it.next())n++;r.actors=n}catch(_){}
@@ -68,6 +75,23 @@ def summarize(rows: list[dict]) -> str:
     span = max(t1 - t0, 1e-9)
     return (f"renderer private memory {m0:.0f} -> {m1:.0f} MB over {span / 60:.1f} min "
             f"({(m1 - m0) / span * 60:+.0f} MB/min), peak {peak:.0f} MB")
+
+
+def diagnose(code: int | None, rows: list[dict]) -> str | None:
+    """For a V8 fatal error, which of its two causes the last samples point to."""
+    if code is None or code & 0xFFFFFFFF != V8_FATAL:
+        return None
+    heap = [r for r in rows if r.get("js_heap_used_mb") and r.get("js_heap_limit_mb")]
+    if heap and heap[-1]["js_heap_used_mb"] >= 0.75 * heap[-1]["js_heap_limit_mb"]:
+        r = heap[-1]
+        return (f"likely out of JS memory: the JS heap was at {r['js_heap_used_mb']:.0f} of "
+                f"{r['js_heap_limit_mb']:.0f} MB (a cap --max-old-space-size can't raise)")
+    mem = [r["private_mb"] for r in rows[-6:] if r.get("private_mb")]
+    if len(mem) >= 2 and mem[-1] - mem[0] > 1000:
+        return ("likely out of JS memory: memory was climbing fast (over 1 GB in the last minute) "
+                "and can fill the heap between samples")
+    return ("likely an array or string past V8's size limit (JS memory wasn't near its cap): "
+            "a runaway list in the game's code")
 
 
 class RendererProcess:
@@ -140,17 +164,19 @@ class MemoryLog:
             csv.writer(f).writerow([_cell(row.get(k)) for k in FIELDS])
 
     def crash(self, exit_code: int | None) -> str:
-        """Append a crash report to crashes.log; return its first line."""
+        """Append a crash report to crashes.log; return its first line (and the likely cause)."""
         last = self.rows[-1] if self.rows else {}
         head = (f"{time.strftime('%Y-%m-%d %H:%M:%S')}  renderer crashed: {describe_exit(exit_code)}; "
                 f"scene {last.get('scene')}, menu {last.get('menu')}/{last.get('menu2')}")
-        lines = [head, "  " + summarize(self.rows), "  last samples (oldest first):",
+        why = diagnose(exit_code, self.rows)
+        lines = [head] + ["  " + x for x in (why, summarize(self.rows)) if x]
+        lines += ["  last samples (oldest first):",
                  "    " + ",".join(FIELDS)]
         lines += ["    " + ",".join(_cell(r.get(k)) for k in FIELDS) for r in self.rows]
         with (self.dir / "crashes.log").open("a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n\n")
         self.rows = []
-        return head
+        return head + (f"\n   {why}" if why else "")
 
 
 class CrashWatch:
@@ -211,13 +237,28 @@ class CrashWatch:
         self.log.add(row)
         return row
 
+    def heap_warning(self, row: dict) -> str | None:
+        """A one-time warning when the JS heap passes 80% of its cap (re-armed below 70%)."""
+        used, cap = row.get("js_heap_used_mb"), row.get("js_heap_limit_mb")
+        if not used or not cap:
+            return None
+        if used < 0.7 * cap:
+            self._warned = False
+        elif used >= 0.8 * cap and not getattr(self, "_warned", False):
+            self._warned = True
+            return (f"JS memory is at {used:.0f} of {cap:.0f} MB; the page white-screens at the "
+                    f"cap. Scene {row.get('scene')}: please report it (crash watch logs).")
+        return None
+
 
 def post_ctrl_r(title: str = "Legends Of Idleon") -> bool:
     """Press Ctrl+R in the game window without focusing it or touching the real keyboard.
 
     Posted key messages carry no modifier state (Chromium reads Ctrl from the thread's keyboard
     state), so attach to the window's input thread and mark Ctrl down there for the moment the
-    keys are handled. Returns False if the window isn't found."""
+    keys are handled. Electron only runs the reload shortcut for an active window, so when the
+    game isn't in front it is told it is (a message, not a real focus change) and told again
+    afterwards that it isn't. Returns False if the window isn't found."""
     if sys.platform != "win32":
         return False
     from ctypes import wintypes
@@ -238,6 +279,10 @@ def post_ctrl_r(title: str = "Legends Of Idleon") -> bool:
     if not found:
         return False
     hwnd = found[0]
+    background = u.GetForegroundWindow() != hwnd
+    if background:
+        u.SendMessageW(hwnd, 0x0006, 1, 0)             # WM_ACTIVATE, WA_ACTIVE
+        u.SendMessageW(hwnd, 0x0007, 0, 0)             # WM_SETFOCUS
     me, them = k.GetCurrentThreadId(), u.GetWindowThreadProcessId(hwnd, None)
     attached = bool(u.AttachThreadInput(me, them, True))
     saved = (ctypes.c_ubyte * 256)()
@@ -256,6 +301,9 @@ def post_ctrl_r(title: str = "Legends Of Idleon") -> bool:
         u.PostMessageW(hwnd, 0x101, 0x11, 0xC01D0001)
         if attached:
             u.AttachThreadInput(me, them, False)
+        if background:
+            u.SendMessageW(hwnd, 0x0008, 0, 0)         # WM_KILLFOCUS
+            u.SendMessageW(hwnd, 0x0006, 0, 0)         # WM_ACTIVATE, WA_INACTIVE
     return True
 
 
