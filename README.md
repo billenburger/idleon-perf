@@ -1,0 +1,106 @@
+# idleon-perf
+
+Performance patches for the **Legends of Idleon Steam client** on Windows.
+
+The client is an Electron app running a Stencyl/OpenFL game. `idleon-perf`
+starts it with Chromium's debugging port open on 127.0.0.1. It then patches
+the running game in memory: a frame-rate cap, an engine fix and optional
+faster drawing. **Nothing on disk is changed.** Close the game and every patch
+is gone.
+
+Unofficial; not affiliated with or endorsed by Lavaflame2. Use at your own risk.
+
+## What it changes
+
+| Patch | Default | Effect (measured on one PC) |
+|---|---|---|
+| **Frame-rate cap** (`--fps`, default 60) | on | The game redraws on every monitor refresh: 240 times a second on a 240 Hz monitor. Game logic runs in fixed 10 ms steps, so capping drawing doesn't change game speed. Uncapped, Sushi Station drew 226 fps with the main thread 92% busy. |
+| **Timer fix** (`Engine.recycleActor`) | on | Removing an actor scanned *every* pending timer. With a big pile of item drops that was 14% of the CPU; indexing timers per actor gave +25-35% fps on that pile. |
+| **Summoning: stat lookup cache** | on | The battle looks up every unit's speed in a 52 KB if-chain, 100 times a second. Caching it per logic step: ~15% less main-thread time in busy fights. |
+| **Summoning: hit-check fast path** | on | Every few steps, each unit is checked against every enemy. Skipping enemies that are provably out of reach about halves the summoning draw step at 100-380 units. |
+| **WebGL renderer** (`--webgl`) | off, **experimental** | The game draws with Canvas 2D. This turns on OpenFL's WebGL renderer, which the build compiled out. |
+| ↳ sprite batching | with `--webgl` | Draws a busy map in ~25 draw calls instead of 400+: **-35% main-thread time per frame** on a busy combat map (5.75 vs 8.81 ms). |
+| ↳ GL call cache | with `--webgl` | Drops redundant WebGL state calls. No measurable effect alongside batching; it helps if batching is off. |
+| ↳ texture atlas (`--atlas`) | off, experimental | ~4 draws a frame, but no measured gain over batching. |
+
+The summoning patches pick the same results as the game's own code; they only
+get there faster. Each one recomputes a sample of its answers the original way
+and counts any difference: over 40,000 such checks, there were none.
+
+Your gains depend on your PC, your monitor and where you are in the game. The
+full measurements are in [docs/technical-notes.md](docs/technical-notes.md).
+
+## Requirements
+
+- Windows, with Steam and the Steam version of Legends of Idleon
+- [Python 3.10 or newer](https://www.python.org/downloads/) (tick "Add
+  python.exe to PATH" in the installer). Nothing else to install.
+
+## Use it
+
+1. Start Steam. **Close Idleon** if it's running.
+2. Double-click `idleon-perf.bat`, or in a terminal in this folder:
+
+   ```
+   py -m idleon_perf
+   ```
+
+   It finds the game through Steam, starts it and applies the patches.
+3. Leave the window open while you play. It re-applies the patches if the
+   page reloads (Ctrl+R) and exits when the game closes.
+
+To try the faster WebGL drawing:
+
+```
+py -m idleon_perf --webgl
+```
+
+If something looks wrong under `--webgl` (a missing or dim sprite, a blank
+menu), close the game and start it again without `--webgl`.
+
+To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
+
+### Options
+
+```
+--fps N               draw-rate cap; 0 = the game's default (every monitor refresh). Default 60
+--webgl               EXPERIMENTAL: WebGL renderer + sprite batching + GL call cache
+--no-batch            with --webgl, draw each sprite separately (OpenFL's own path)
+--no-gl-cache         with --webgl, don't filter redundant WebGL calls
+--atlas               with --webgl, EXPERIMENTAL texture atlas
+--no-recycle-patch    skip the timer fix
+--no-summoning-cache  leave the summoning battle unpatched
+--stats N             print fps / main-thread load / actor counts every N seconds
+--exe PATH            path to LegendsOfIdleon.exe if it isn't found through Steam
+--port N              debugging port (default 9222)
+--js-flags FLAGS      V8 flags for the launch (default --max-old-space-size=12288,
+                      a heap *limit*, not an allocation)
+--chrome-arg FLAG     extra Chromium switch, repeatable
+```
+
+When `idleon-perf` starts the game, your Steam launch options for Idleon are
+not used. Pass them with `--js-flags` / `--chrome-arg` instead.
+
+## Safety
+
+- **While it runs, any program on your PC can control the game page** through
+  the debugging port. It only listens on 127.0.0.1, so other machines can't
+  reach it. Don't run it alongside software you don't trust.
+- Game files are never modified. Everything is applied in memory over the
+  debugging connection and disappears when the game closes.
+- After a game update, `idleon-perf` looks for the exact code it patches. If
+  that code changed, it refuses to patch and says so, instead of guessing.
+
+## Tests
+
+```
+py -m pip install pytest
+py -m pytest
+```
+
+The tests cover the pure logic (finding the patch points, building the patch
+expression, the WebSocket framing); they don't need the game.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

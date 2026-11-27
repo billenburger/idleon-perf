@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "idleon-perf"
+version = "0.5.0"
+description = "In-memory performance patches for the Legends of Idleon Steam client"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+idleon-perf = "idleon_perf.launcher:run"
+
+[tool.setuptools]
+packages = ["idleon_perf"]
+
+[tool.setuptools.package-data]
+idleon_perf = ["*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,315 @@
+# Idleon client performance
+
+Measured 2026-11-27 on one desktop PC (6-core CPU, high-end GPU, 240 Hz monitor) with the Chrome DevTools Protocol against the live
+Steam client. Tool: `idleon-perf` (`idleon_perf/launcher.py`).
+
+## What the client is
+
+- Electron 11.5 / Chromium 87 wrapper (`resources/app.asar`). Its
+  `src/main/config.js` sets `OVERLAY_FIX`, which forces `--in-process-gpu
+  --disable-direct-composition` (a Steam-overlay workaround).
+- The game is a Stencyl project (Haxe -> OpenFL/Lime HTML5), one 25 MB
+  `distBuild/static/game/N.js`, running in an iframe on a 960x540 canvas.
+- **Renderer: Canvas 2D by default.** The Lime window config has
+  `context.type:null`, so Lime never tries WebGL. See "WebGL renderer" below
+  for how `idleon-perf --webgl` turns OpenFL's GPU renderer back on.
+- **Game logic is single-threaded JavaScript on a fixed 10 ms step**
+  (Stencyl `Engine.postUpdate`: `while (acc > STEP_SIZE) update(10)`, frame
+  delta capped at 200 ms). Drawing happens once per frame. So the frame
+  rate never changes game speed until a frame takes >200 ms, after which
+  game time slows down.
+
+RAM is not a constraint: the renderer used ~2 GB of the 12 GB heap the Steam
+launch option allows; garbage collection was <0.5% of CPU in every profile.
+The limit is one CPU core.
+
+## Findings
+
+| Scene | fps | main thread | notes |
+|---|---|---|---|
+| Sushi Station (light) | 226 | 92% | redrawing every 240 Hz refresh |
+| Combat map, normal | 40-48 | 99% | ~1,850-2,400 canvas draw calls/frame |
+| Combat, full inventory, ~5 min | 72 -> 3 | 99.7% | ground drops pile up |
+
+Combat CPU split: ~40% Stencyl logic (per-actor updates, behaviours),
+~30% canvas drawing (`drawImage`/`setTransform` + OpenFL display-list
+transforms), ~18% browser overhead, ~4% `getImageData` from software
+glow/outline filters.
+
+### GPU vs software canvas (A/B 2026-11-27)
+
+Same busy map, uncapped, three 8 s CPU profiles per side; "drawing" is time
+under OpenFL's `__render`, per rendered frame.
+
+| | actors | fps | drawing ms/frame | browser native share |
+|---|---|---|---|---|
+| GPU canvas (default) | 308-359 | 139-151 | 1.8-2.1 | 28-30% |
+| `--disable-accelerated-2d-canvas` | 260-316 | 102-112 | 2.1-2.3 | 37-43% |
+
+Software canvas is ~25% slower even with fewer actors: removing the
+`getImageData` GPU readbacks doesn't pay for rasterising every sprite on the
+main thread. Keep the default. (`idleon-perf --chrome-arg=...` runs such
+A/Bs.)
+
+### WebGL renderer (`--webgl`, 2026-11-27)
+
+Forcing `type:"webgl"` alone gives a black screen: the game is built with
+OpenFL's `canvas` define, which compiles the OPENGL/WEBGL case out of
+`Stage.__createRenderer`, so no renderer exists and Stencyl's
+`GLUtil.initialize` throws on the null `stage.context3D`. But
+`OpenGLRenderer`, `Context3D` and every `Context3D*` draw class are still in
+the bundle. `idleon_perf/webgl.js` restores that case verbatim from OpenFL 9 at the
+Lime window constructor (before the stage exists) and asks Lime for WebGL.
+Character select and a busy combat map render the same as Canvas 2D.
+
+Same busy map, uncapped:
+
+| | actors | fps | main thread | JS drawing ms/frame | browser native | idle |
+|---|---|---|---|---|---|---|
+| Canvas 2D | 308-359 | 139-151 | 96-97% | 1.8-2.1 | 28-30% | ~3% |
+| WebGL | 299-335 | 144-168 | 91-92% | 2.7-2.9 | 4.5-5% | ~9% |
+
+Non-logic cost per frame: ~4.1 ms WebGL vs ~5.0 ms canvas (-17%). OpenFL's
+GL renderer doesn't batch: one draw call per sprite (~365/frame), and
+`updateShader` -> `Shader.__updateGL` -> `ShaderParameter.__updateGL` is 37%
+of drawing time, re-sending every shader parameter per sprite.
+
+**GL state cache** (`idleon_perf/glcache.js`, on with `--webgl`): of the GL calls
+that setup makes, `enable/disableVertexAttribArray`, `vertexAttrib4f`,
+`activeTexture` and `uniform1i` were 100% no-ops and `bindTexture` 51%
+(~760k/s). The cache skips calls that wouldn't change state (93% of the calls
+it wraps) and drops its caches whenever the state could change behind it
+(VAO switch, deletes, relink, context loss). A/B alternating on/off in a
+2,200-2,900-actor scene: ~10-15% less main-thread time per frame.
+
+**Sprite batching** (`idleon_perf/batch.js`, on with `--webgl`; `--no-batch` turns it
+off). In Idleon nearly every sprite has its own texture (333 textures for 353
+sprites in one frame), so batching by shared texture would save nothing. Instead
+the batcher binds up to 16 textures per draw call and the fragment shader picks
+one per quad. `Context3DBitmap.render` queues plain sprites (default shader, no
+mask or scrollRect) with their transform applied on the CPU. Every Context3D
+entry point that changes state, draws, clears or presents flushes the queue
+first, so draw order and masks are preserved. The flush keeps Context3D's
+mirror of GL state accurate, so OpenFL's own draws are unaffected.
+
+- Screenshots with batching on and off are pixel-identical in static areas
+  (UI bar, panels, text); the only differences are animated things.
+- Busy combat map, 60 fps cap, alternating on/off in 2 s windows (6 pairs):
+  **6.7 vs 9.7 ms main-thread time per frame (-31%)**, ~25 draw calls per frame
+  instead of 400-650. Drawing fell from 32% to 18% of CPU samples.
+- What remains in drawing time is mostly `bindTexture` (16 per draw).
+
+**Texture atlas** (`--atlas`, off by default). Copies small textures (≤256 px)
+into shared 2048×2048 pages, GPU to GPU via `copyTexSubImage2D` through a
+read framebuffer. Each copy gets a 1-texel border that duplicates its edges,
+so smoothed sprites don't bleed into their neighbours. Things that matter:
+
+- Stencyl gives every actor its own BitmapData over a shared lime Image (396
+  textures for 10 images in one scene), and keeps making new ones (~185/s on
+  the combat map). Copies are keyed by image and version, so a new actor reuses
+  the existing copy. Without this, the atlas copied constantly and was slower
+  than batching alone.
+- A texture is copied only after it has been drawn unchanged in 3 frames.
+  Uploads bump a stamp that triggers a recopy. Render targets, alpha-only
+  textures and textures that keep changing are never atlased. When the pages
+  fill up, the atlas is rebuilt (it turns itself off after more than 3
+  rebuilds in 10 s).
+- `checkFramebufferStatus` can stall on the GPU. It's only queried for
+  textures that weren't uploaded from an RGBA image.
+
+Result on the busy map: 96% of sprites drawn from the atlas, **4-5 draw calls
+per frame**. But main-thread time matches batching alone within noise (median
+10.6 vs 10.8 ms; OpenFL 15.4). Some atlas windows ran at ~54 fps with the CPU
+only ~57% busy, which hints at GPU-side cost. `bindTexture` was mostly filtered
+by the GL cache already, so its native cost was smaller than its profile share
+suggested. Kept as opt-in until a heavier scene shows a gain.
+
+**Sharing one texture per image** (tried, dropped): halved draws again but no
+main-thread change. It also showed that **the game draws into canvas-backed
+lime Images without bumping `image.version`**. Anything that caches GPU copies
+by image (the atlas included) must only trust `<img>`-backed images or watch
+for re-uploads. The atlas recopies on every upload and only shares copies
+between textures that were each uploaded from the same image version, so it
+isn't exposed the same way.
+
+**Where it stands:** with batching on, drawing is no longer the bottleneck.
+On the busy map the main thread is mostly Stencyl logic (actor updates,
+timers). Fewer draw calls past this point don't show up in frame time.
+- The flush-first wrappers run thousands of times a frame. A first version
+  used `f.apply(this, arguments)` and was itself 65% of drawing time. Keep
+  them to fixed parameters and to entry points only.
+
+
+### Summoning (profiled 2026-11-27)
+
+Busy fight (~800 sprites/frame) with WebGL + batching: 57-58 fps, main thread
+64-83% busy, occasional 250 ms hitches. Drawing is ~12% of the main thread.
+Most of it is game logic in two scripts:
+
+| | main-thread share |
+|---|---|
+| `ActorEvents_623` (summoning screen), inclusive | 17-35%, grows with the fight |
+| of which `_event_13` (its draw handler), self | ~13% |
+| `ActorEvents_579._customBlock_Summoning` (stat lookup) | 10-16% |
+
+`_customBlock_Summoning` is one 52 KB chain of `if ("Key" == e) return ...`.
+Every 10 ms step, `_event_11` looks up `"UnitSpd"` for every unit and
+`"EnemySpd"` for every enemy:
+
+- UnitSpd sits ~70% of the way down the chain.
+- EnemySpd falls through all of it into `_customBlock_Summoning2`.
+- Both call `"EndlessModifierID"` twice, and that recurses once.
+
+So each lookup is about five chain walks.
+
+**Lookup cache** (`idleon_perf/summoning.js`, on by default; `--no-summoning-cache`
+turns it off). Caches those three keys per argument for one `Engine.update`
+step. They are pure reads of the unit table, the wave's endless modifier and
+opponent difficulty. Every 64th hit is recomputed and compared.
+
+- In a busy fight: 4,778 checks, 0 mismatches.
+- Up to 36,000 lookups/s served from the cache.
+- About 5-8% less main-thread time per frame. Load rose through the A/B, so
+  each off window was compared with the on windows either side of it.
+
+**The battle runs in the draw handler.** `_event_13` doesn't just draw. It
+also runs the battle:
+- moves unit and enemy sprites;
+- runs the hit check;
+- ages damage numbers and splats;
+- removes the dead.
+
+So the battle's pace follows the draw rate. A timing probe (an instrumented
+copy of the handler with timers between sections) put almost all of it in
+the **hit check**. Every third logic step, each ready unit is walked against
+every enemy in list order. The first enemy that is alive and within
+`DistanceEqn` reach gets hit. Every value goes through `Script.asNumber`, so
+the cost is units × enemies.
+
+**Hit-check fast path** (`idleon_perf/summoning_draw.js`, on with the cache):
+- When a pass starts, enemy x, y and reach are converted to numbers once.
+- An enemy is skipped when `DistanceEqn`'s first term alone already reaches
+  it. That term is `.9604339*max(|dx|,|dy|)`, a lower bound on the distance.
+- The rest get the game's own test (live HP, the game's `DistanceEqn`) in the
+  same order, so the same enemy is chosen. The game's code then plays the hit.
+- Every 64th unit is also scanned the original way: 15,000+ checks over two
+  fights, 0 mismatches.
+- With every patch compiled properly (next section), the whole draw handler
+  costs 1.3-1.9 ms/frame at 100-345 units with the fast path off, and
+  0.8-1.0 ms on. In that fight the launcher read 60 fps at 40-51% main thread;
+  the morning's fight read 57-58 fps at 64-83%. Those are different fights, so
+  this isn't an A/B.
+
+The probe's first readings (47 ms/frame, 16 fps at 348 units) were wrong. The
+probe was compiled at the breakpoint, which made it about 1,000× slower (next
+section). The 13% "self" in the profile above was measured while every
+launcher patch was slowed the same way.
+
+### Patches must not be compiled at the breakpoint (found 2026-11-27)
+
+The launcher evaluates its patches in a paused `Engine.onUpdate` frame. That
+is the only place `this` is the engine and the game's minified names are in
+scope. But V8 compiles code evaluated there (`Debugger.evaluateOnCallFrame`)
+for debug-evaluate and never optimizes it, even after the debugger detaches.
+
+The same numeric loop:
+
+| compiled by | time |
+|---|---|
+| `evaluateOnCallFrame` | 204 ms |
+| `new Function` / indirect eval at the same breakpoint | 0.19 ms |
+| the page itself | 0.19 ms |
+
+Every patch before VERSION 5 ran that way: the batching renderer, the GL
+cache, the recycle fix and the summoning cache. Their gains were measured
+with that handicap.
+
+Re-measured on VERSION 5, combat stress map, 200-380 actors, main-thread
+ms/frame:
+
+| | batching on/off A/B, 6+6 rounds | 3-way, 4 rounds each (median) |
+|---|---|---|
+| OpenFL renderer | 8.81 | 9.15 |
+| sprite batching | 5.75 (-35%) | 6.24 |
+| + atlas | | 6.72, one round at 13.3 ms / 43 fps |
+
+Batching gains a little more than the -31% measured before the fix. The atlas
+is still no better than batching alone, and still opt-in.
+
+GL cache on/off with batching on (same map, 6+6 rounds): 7.55 vs 7.66 ms/frame
+mean, and medians about 7.2 vs 7.4. That's within noise. With batching it
+only skips ~6,000 redundant calls/s, out of 50,000-90,000 GL calls/s that pass
+through its wrappers. Its 10-15% gain was measured before batching, when there
+were 400+ draws a frame. It stays on: it costs nothing measurable and still
+helps if batching is turned off.
+
+Summoning lookup cache on/off, busy fight, 3 s windows. Busy stretch, 230-380
+units, main-thread ms/frame:
+
+| on | off | difference |
+|---|---|---|
+| 7.41 | 8.17 | -9% |
+| 6.80 | 9.20 | -26% |
+| 10.64 | 11.99 | -11% |
+| 9.02 | 11.15 | -19% |
+| 9.62 | 11.43 | -16% |
+
+About -15%, against 5-8% before the fix. It served 31,000-44,000 lookups/s
+from the cache, with 26,889 self-checks and 0 mismatches. That fight held
+~60 fps throughout; the busiest windows were 54-72% main thread.
+
+Fix: `compiled_at_global` in `idleon_perf/launcher.py`. The breakpoint only calls each
+patch; its source is compiled by an indirect eval. It gets `this`, the class
+registry and a resolver for module-scope names as arguments. The hit-check
+patch uses the resolver once, to pass the game's minified names into a
+`new Function` copy of the handler. Rule for new patches: no function a patch
+leaves behind may be created by code evaluated directly at the breakpoint.
+
+### Uncapped redraw on high-refresh monitors
+
+The game sets `frameRate 65`; Lime's `setFrameRate` treats anything >= 60 as
+`framePeriod = -1` ("every requestAnimationFrame"). At 240 Hz that is ~4x
+the drawing work for nothing. `idleon-perf` sets `framePeriod = 1000/fps`
+(default 60). Only helps scenes that were above the cap.
+
+### Full inventory: item drops
+
+While the inventory is full, every drop stays on the ground for its 25-min
+despawn timer. Each drop (actor type 44, `ActorEvents_44`) owns ~8 engine
+timers: repeating 50/100/500/600/700 ms, a 10-min one, the 25-min despawn,
+and a 2 s pickup retry. 4,500 drops = ~40k timers walked every 10 ms step.
+
+Each failed pickup also spawned a "FULL_INVENTORY" popup actor (type 34,
+`ActorEvents_34`), queued at (8,457). They peaked at ~4,800 live; recycling
+them took 4.6 -> 12.8 fps. **The in-game option that turns these popups off**
+(it is `OptionsListAccount[539]`) makes each popup recycle itself in `init`
+— they are still created, but don't live.
+
+**The only real fix is not letting the inventory fill.** Nothing client-side
+makes thousands of ground drops cheap.
+
+### Engine.recycleActor is O(all timers)
+
+Stencyl's `recycleActor` cancels the actor's timers by scanning every
+pending timer and splicing matches out. With ~40k timers this was 14% of CPU
+on its own. `idleon_perf/patches.js` indexes timers per actor and marks them
+`done` instead (`Engine.update` already skips and drops done timers; removed
+timers never ran again in the original either). A/B on the same drop pile:
+3.1 -> 3.8 and 2.6 -> 3.5 fps (+25-35%); timer counts identical either way.
+
+## How idleon-perf works
+
+1. Starts `LegendsOfIdleon.exe` with `--remote-debugging-port=9222
+   --remote-debugging-address=127.0.0.1` (Steam must be running; the Steam
+   launch options are not used), or attaches if it is already running with
+   the port. **While it runs, any local program can control the game page.**
+2. Reads N.js through `Debugger.getScriptSource`, finds `Engine.onUpdate`
+   by a structural regex (`ENGINE_ANCHOR`; refuses to guess if a game update
+   changes it), pauses there once for a few ms and runs `idleon_perf/patches.js`
+   with `this` = the engine (it isn't reachable from `window`).
+3. Watches every 5 s; re-applies after a page reload (Ctrl+R). Exits when
+   the game closes. Nothing on disk is changed.
+
+Don't wrap the iframe's `requestAnimationFrame` to cap the frame rate: a
+first attempt doing that froze drawing for ~12 s. Use Lime's `framePeriod`.
+
