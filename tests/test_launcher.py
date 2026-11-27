@@ -75,7 +75,7 @@ def test_patch_expr_class_patches_need_the_registry():
     assert "__perfBatch" not in bare and "__perfSumm" not in bare
     expr = build_patch_expr(60, True, registry="A")
     assert "__perfBatch" in expr and "__perfSumm" in expr and "__perfHits" in expr
-    assert expr.count(".call(this, A, ") == 5         # patches, gl cache, batch, 2x summoning
+    assert expr.count(".call(this, A, ") == 6         # patches, gl cache, batch, 2x summoning, sweep
     assert expr.rstrip().endswith("].join('; ')")
     assert "__ATLAS__" not in expr and "atlasOn: false" in expr
     assert "atlasOn: true" in build_patch_expr(60, True, registry="A", atlas=True)
@@ -145,3 +145,51 @@ def test_ws_decode_waits_for_complete_frame():
     frame = encode_frame(b"x" * 300, b"abcd")
     for cut in (1, 3, 8, len(frame) - 1):
         assert decode_frame(frame[:cut]) == (None, frame[:cut])
+
+
+def test_patch_expr_image_sweep_is_on_by_default():
+    assert "__perfSweep" in build_patch_expr(60, True)
+    assert "__perfSweep" not in build_patch_expr(60, True, image_sweep=False)
+
+
+SWEEP_HARNESS = r"""
+const fs = require('fs');
+let now = 0, tick = null;
+globalThis.performance = { now: () => now };
+globalThis.setInterval = (f) => { tick = f; return 1; };
+globalThis.clearInterval = () => {};
+globalThis.self = globalThis;
+const parent = { removed: [], removeChild(x) { this.removed.push(x.id); x.parent = null; } };
+const img = (id, alpha) => ({ id, __alpha: alpha, parent });
+const imgs = [];
+for (let i = 0; i < 400; i++) imgs.push(img(i, 0));            // orphans: hidden, unreferenced
+const held = img(1000, 0), shown = img(1001, 1);                  // hidden but referenced; visible
+imgs.push(held, shown);
+const script = { _UI: [[held]], _Map: { h: { k: shown } } };
+const actor = { typeID: 713, attachedImages: imgs, behaviors: { behaviors: [{ script }] } };
+const eng = { allActors: { iterator() { let i = 0; const l = [actor]; return { hasNext: () => i < l.length, next: () => l[i++] }; } },
+              behaviors: { behaviors: [] } };
+const msg = new Function('return (\n' + fs.readFileSync(process.argv[2], 'utf8') + '\n)').call(eng);
+tick();                       // first sighting: nothing removed yet
+const first = parent.removed.length;
+now = 25000; tick();          // 25 s later: the orphans go
+console.log(JSON.stringify({ msg, first, removed: parent.removed.length, left: actor.attachedImages.map(x => x.id),
+                             sweepRemoved: self.__perfSweep.removed }));
+"""
+
+
+def test_image_sweep_removes_only_old_unreferenced_hidden_images(tmp_path):
+    import json
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    harness = tmp_path / "harness.js"
+    harness.write_text(SWEEP_HARNESS, encoding="utf-8")
+    patch = Path(__file__).parent.parent / "perf" / "imagesweep.js"
+    out = json.loads(subprocess.run(["node", str(harness), str(patch)], capture_output=True, text=True,
+                                    check=True).stdout)
+    assert out["msg"] == "image sweep on"
+    assert out["first"] == 0
+    assert out["removed"] == 400 and out["sweepRemoved"] == 400
+    assert out["left"] == [1000, 1001]

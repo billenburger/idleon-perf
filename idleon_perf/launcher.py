@@ -32,7 +32,7 @@ else:             # run as a plain script
     from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
     from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 7
+VERSION = 8
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -41,6 +41,7 @@ GLCACHE_JS = Path(__file__).with_name("glcache.js")
 BATCH_JS = Path(__file__).with_name("batch.js")
 SUMMONING_JS = Path(__file__).with_name("summoning.js")
 SUMMONING_DRAW_JS = Path(__file__).with_name("summoning_draw.js")
+IMAGESWEEP_JS = Path(__file__).with_name("imagesweep.js")
 
 # Stencyl Engine.onUpdate: `this` is the engine. Matched structurally, not by minified names.
 ENGINE_ANCHOR = re.compile(r"onUpdate:function\((\w+)\)\{var \w+=\(\1=\w+\.getTimer\(\)\)-this\.lastTime")
@@ -88,11 +89,13 @@ def compiled_at_global(src: str, registry: str | None) -> str:
 
 
 def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry: str | None = None,
-                     batch: bool = True, atlas: bool = False, summoning: bool = True) -> str:
+                     batch: bool = True, atlas: bool = False, summoning: bool = True,
+                     image_sweep: bool = True) -> str:
     """Expression evaluated with `this` = the Stencyl engine; yields a status string.
     The patches that reach into game classes need ``registry``, the Haxe class registry's
     minified name: sprite ``batch``ing (plus the ``atlas``) and the ``summoning`` patches
-    (stat lookup cache, battle hit-check fast path)."""
+    (stat lookup cache, battle hit-check fast path). ``image_sweep`` removes images the game
+    attached and then lost (the spelunking floor-tile leak)."""
     args = json.dumps({"fps": fps, "recycle": recycle, "version": VERSION})
     parts = [PATCH_JS.read_text(encoding="utf-8").replace("__ARGS__", args)]
     if gl_cache:   # only when the stage actually renders through WebGL
@@ -102,6 +105,8 @@ def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry:
         parts.append(BATCH_JS.read_text(encoding="utf-8").replace("__ATLAS__", "true" if atlas else "false"))
     if registry and summoning:
         parts += [SUMMONING_JS.read_text(encoding="utf-8"), SUMMONING_DRAW_JS.read_text(encoding="utf-8")]
+    if image_sweep:
+        parts.append(IMAGESWEEP_JS.read_text(encoding="utf-8"))
     return "[\n" + ",\n".join(compiled_at_global(p, registry) for p in parts) + "\n].join('; ')"
 
 
@@ -236,12 +241,12 @@ class GameSession:
             "return s?{version:s.version,fps:s.fps,recycle:s.recycle,renderer:s.renderer}:null})()")
 
     def apply(self, fps: float, recycle: bool, gl_cache: bool = True, batch: bool = True,
-              atlas: bool = False, summoning: bool = True) -> str | None:
+              atlas: bool = False, summoning: bool = True, image_sweep: bool = True) -> str | None:
         src = self.game_source()
         line, col, _ = find_anchor(src, ENGINE_ANCHOR)
         registry = class_registry(src) if batch or summoning else None
         return self.eval_at(line, col, build_patch_expr(fps, recycle, gl_cache, registry,
-                                                        batch, atlas, summoning))
+                                                        batch, atlas, summoning, image_sweep))
 
     def reload_with_webgl(self) -> str | None:
         line, col, expr = build_webgl_expr(self.game_source())
@@ -261,7 +266,7 @@ class GameSession:
             "const c={};let n=0;for(const it=e.allActors.iterator();it.hasNext();){const a=it.next();"
             "if(!a)continue;n++;c[a.typeID]=(c[a.typeID]||0)+1}"
             "return {t:performance.now(),frames:e.__perfStats.frames,actors:n,drops:c[44]||0,"
-            "timers:e.tasks.length}})()")
+            "timers:e.tasks.length,swept:(window.frames[0].__perfSweep||{}).removed}})()")
         m = self.metrics()
         cur = {**(now or {}), "task": m.get("TaskDuration"), "ts": m.get("Timestamp")}
         if not prev or not now or "frames" not in prev or None in (cur["task"], prev["task"]):
@@ -270,7 +275,8 @@ class GameSession:
         fps = (cur["frames"] - prev["frames"]) / dt if dt > 0 else 0
         busy = 100 * (cur["task"] - prev["task"]) / max(cur["ts"] - prev["ts"], 1e-6)
         return (f"fps {fps:5.1f}  main-thread {busy:4.0f}%  actors {now['actors']}  "
-                f"drops {now['drops']}  timers {now['timers']}"), cur
+                f"drops {now['drops']}  timers {now['timers']}"
+                + (f"  swept {now['swept']}" if now.get("swept") else "")), cur
 
 
 def connect(port: int, timeout: float) -> CDP:
@@ -332,6 +338,9 @@ def run(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-summoning-cache", action="store_true",
                     help="leave the summoning battle unpatched: no stat lookup cache or hit-check"
                          " fast path (see idleon_perf/summoning*.js)")
+    ap.add_argument("--no-image-sweep", action="store_true",
+                    help="don't remove images the game attached and then lost (the spelunking "
+                         "floor-tile leak; see idleon_perf/imagesweep.js)")
     ap.add_argument("--stats", type=float, default=0, metavar="SECONDS", help="print stats every N seconds")
     ap.add_argument("--no-crash-watch", action="store_true",
                     help="don't log memory, record white-screen crashes or reload after them")
@@ -432,7 +441,8 @@ def run(argv: list[str] | None = None) -> int:
                           "with Canvas 2D (the other patches still apply). Use --canvas to skip the attempt.")
             if not st or st.get("version") != VERSION or st.get("fps") != a.fps:
                 msg = s.apply(a.fps, recycle, not a.no_gl_cache,   # None until the engine runs
-                              not a.no_batch, a.atlas, not a.no_summoning_cache)
+                              not a.no_batch, a.atlas, not a.no_summoning_cache,
+                              not a.no_image_sweep)
                 if msg:
                     print(time.strftime("%H:%M:%S"), "patched:", msg)
                     prev = None

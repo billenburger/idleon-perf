@@ -378,6 +378,38 @@ Next: a real crash. Its report says which of the two V8 causes it was;
 then heap snapshots (OOM) or a search for the growing array in that
 minigame's code (size limit).
 
+### Spelunking leaks its floor tiles (found 2026-11-27)
+
+Found by scanning the live game state for collections that only grow
+(walk `gameAttributes` and every actor's behaviour fields, diff two scans a
+few minutes apart) while spelunking. Nothing in the game's own lists grew;
+the spelunking actor's **attached images** did, by ~1,400 a minute: 7,800
+after a few minutes, every one the same 72x61 floor tile, 99% at alpha 0.
+
+Cause, in ActorEvents_713: `_customEvent_InsideCavernStuff` builds each cave
+layer's floor into `_UIinventory16[17][0..143]` with `addImgInst("CaveTile..")`
++ `attachImageToActor`. Finishing a layer (`_customEvent_SpelunkStuff`, the
+`runLater` fade loop) only `fadeImageTo(.., 0)`s the old tiles; the next layer
+overwrites the array slots without `removeImage`. The old tiles stay attached
+to the actor, unreachable, for as long as the scene lives. Traced live by
+wrapping that actor's `attachedImages.push` for 5 s (stack per attach).
+
+Cost: ~2-3 KB of JS heap each (heap 109 -> 126 MB over ~7k tiles), and the
+display list walks them every frame. At fast layer clears that's ~100k
+tiles an hour: the game slows down the longer you spelunk, and a long
+session heads for the 3.5 GB heap cap. This is a plausible cause of the
+spelunking white screens; not yet proven to be *the* cause.
+
+Fix (`idleon_perf/imagesweep.js`, on by default, `--no-image-sweep` to skip): every
+10 s, for actors with 300+ attached images, remove images that no script can
+reach (walk every actor's and the scene's behaviour fields, arrays, plain
+objects and haxe maps), are at alpha 0, and have been both for 20 s - exactly
+what `Script.removeImage` does, at most 1,500 a pass. Dry run first: all
+10,665 candidates were the leaked tiles, nothing visible, and every image a
+script still held was kept. Live: 7,500 removed in ~70 s, **main thread
+63% -> 36%** at 60 fps in spelunking. A pass costs ~20-27 ms (the reference
+walk), once every 10 s.
+
 ## How idleon-perf works
 
 1. Starts `LegendsOfIdleon.exe` with `--remote-debugging-port=9222

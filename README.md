@@ -18,6 +18,7 @@ Unofficial; not affiliated with or endorsed by Lavaflame2. Use at your own risk.
 | **Timer fix** (`Engine.recycleActor`) | on | Removing an actor scanned *every* pending timer. With a big pile of item drops that was 14% of the CPU; indexing timers per actor gave +25-35% fps on that pile. |
 | **Summoning: stat lookup cache** | on | The battle looks up every unit's speed in a 52 KB if-chain, 100 times a second. Caching it per logic step: ~15% less main-thread time in busy fights. |
 | **Summoning: hit-check fast path** | on | Every few steps, each unit is checked against every enemy. Skipping enemies that are provably out of reach about halves the summoning draw step at 100-380 units. |
+| **Spelunking tile leak fix** (`--no-image-sweep` skips it) | on | Spelunking never removes a cave layer's floor tiles, it only makes them invisible: ~100,000 hidden tiles an hour of fast spelunking, all still walked every frame, and growing toward the memory cap. The launcher removes images no game code can reach any more. In a spelunking session: main-thread load 63% -> 36%. |
 | **WebGL renderer** | on (`--canvas` turns it off) | The game draws with Canvas 2D. This turns on OpenFL's GPU renderer, which the build compiled out: ~17% cheaper than Canvas before batching. If WebGL can't start on your PC, the game stays on Canvas 2D and the other patches still apply. |
 | ↳ sprite batching | with WebGL | Draws a busy map in ~25 draw calls instead of 400+: **-35% main-thread time per frame** on a busy combat map (5.75 vs 8.81 ms). |
 | ↳ GL call cache | with WebGL | Drops redundant WebGL state calls. No measurable effect alongside batching; it helps if batching is off. |
@@ -72,6 +73,7 @@ To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 --no-recycle-patch    skip the timer fix
 --no-summoning-cache  leave the summoning battle unpatched
 --stats N             print fps / main-thread load / actor counts every N seconds
+--no-image-sweep      keep the images the game lost (the spelunking tile leak)
 --no-auto-reload      log white-screen crashes but don't reload the game yourself
 --no-crash-watch      no memory log, crash report or reload
 --log-dir PATH        where the logs go (default .\idleon-perf-logs)
