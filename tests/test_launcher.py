@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from idleon_perf.cdp import decode_frame, encode_frame
-from idleon_perf.launcher import (ENGINE_ANCHOR, build_patch_expr, build_webgl_expr, class_registry,
+from idleon_perf.launcher import (ENGINE_ANCHOR, IMAGESWEEP_JS, build_patch_expr, build_webgl_expr, class_registry,
                            compiled_at_global, find_anchor, launch_args, library_dirs,
                            utf16_position, webgl_step)
 
@@ -186,8 +186,7 @@ def test_image_sweep_removes_only_old_unreferenced_hidden_images(tmp_path):
         pytest.skip("node not installed")
     harness = tmp_path / "harness.js"
     harness.write_text(SWEEP_HARNESS, encoding="utf-8")
-    patch = Path(__file__).parent.parent / "perf" / "imagesweep.js"
-    out = json.loads(subprocess.run(["node", str(harness), str(patch)], capture_output=True, text=True,
+    out = json.loads(subprocess.run(["node", str(harness), str(IMAGESWEEP_JS)], capture_output=True, text=True,
                                     check=True).stdout)
     assert out["msg"] == "image sweep on"
     assert out["first"] == 0
