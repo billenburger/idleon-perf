@@ -181,6 +181,37 @@ opponent difficulty. Every 64th hit is recomputed and compared.
 - About 5-8% less main-thread time per frame. Load rose through the A/B, so
   each off window was compared with the on windows either side of it.
 
+**Summoning units (profiled 2026-12-01, a late fight with 400-800 units).**
+The main thread ran 92-99% busy at 26-60 fps. `_customEvent_SummonUnitq`
+(one call per charge, from the hold timer in `_event_11` or a mouse release
+in `_event_12`) was 8-16% of it. Nearly all of that was `_customBlock_Summoning`:
+- every spawned unit looks up UnitHP, UnitDMG and UnitSpd;
+- UnitHP and UnitDMG are about 15 `SummUpgBonus` lookups each;
+- a doubled upgrade's lookup also runs `getbonus2(597)`, `SummUpgBonus(78)`
+  and the stone trials.
+
+The cache now covers `SummUpgBonus` too. Its inputs (upgrade levels, the
+Doubler list, talent 597, stone trials) don't change mid-fight. UnitHP and
+UnitDMG read live battle state (`GenINFO[123/124/185]`), so they stay
+uncached. Microbenchmark in the live game (HP + DMG + Spd for each of the 7
+unit types, 2,100 units per round, 3 rounds): **148-153 µs per spawned unit
+uncached, 8.5-9.0 µs cached**, about 17× cheaper, with identical sums.
+Not yet re-measured in a real fight.
+
+Also from that profile: `drawString` was ~12%. The engine caches drawn text
+per (string, font, alpha), so this is text that changes every frame.
+Each miss builds a new bitmap and uploads a texture. Not patched yet.
+
+Timing facts from the same fight:
+- **Logic steps stay at ~100/s**, even at 99% main thread.
+- **Mouse releases are per frame, not per step.** `onMouseUp` only sets a
+  boolean. `Engine.update` fires `whenMouseReleased` from it, and
+  `fa.update()` clears it after every step. So all taps that land in one
+  frame make one summon (rapid clicking can't beat the frame rate).
+- **The hit check is limited by frame rate.** `_event_11` counts
+  `GenINFO[122]` down per step. The draw handler runs the hit pass at `<= 0`
+  and resets it to 3, so passes run at min(33/s, fps).
+
 **The battle runs in the draw handler.** `_event_13` doesn't just draw. It
 also runs the battle:
 - moves unit and enemy sprites;
@@ -445,6 +476,34 @@ state directly instead of cloning it first.
   breakpoint across. Reconnecting the moment the page reappears is too
   late: the game has already created its window. Recovery stays Ctrl+R
   then the WebGL reload (~25 s).
+
+### End to end: everything on vs off (2026-11-27)
+
+vSpiritD3 on WebGL. The batching, GL cache, recycle, summoning cache and
+image sweep were switched in place, and so was the frame cap. That rules out
+a reload, but it also leaves out the Canvas 2D → WebGL switch itself. The
+windows were 15 s each, rotating. On this map item drops pile up unless
+someone collects them, and actors climbed from 300 to 2,900 during the run,
+so only the first two rounds were taken at comparable load (~300–450
+actors):
+
+| | fps | main thread | ms/frame | game CPU (cores) |
+|---|---|---|---|---|
+| stock: all off, uncapped (240 Hz) | 131–133 | 91–93% | 6.9 | 1.54–1.61 |
+| all off, 60 cap | 58.7 | 56% | 9.5 | 1.04 |
+| all on, 60 cap | 58–59 | 42% | 7.1 | 0.68–0.78 |
+
+- Against stock, all on halves the game's total CPU and cuts the main
+  thread from ~92% to 42%. Most of that is the cap. The rest is the
+  patches: at the same 60 fps they cost 25% less per frame (9.5 → 7.1 ms)
+  and 30% less CPU.
+- The later rounds can't be compared, because load rose in every window.
+  With 1,100–2,900 actors, all on held 58.6 fps at 1,124 actors. All off
+  managed 17–27 fps at 1,500–1,900, and below 7 fps past 2,500.
+- Memory can't be compared in place: the patches don't free what is
+  already allocated.
+
+Script: the session scratchpad's `bench.py` (not kept in the repo).
 
 ## How idleon-perf works
 

@@ -33,7 +33,7 @@ else:             # run as a plain script
     from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
     from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 9
+VERSION = 11
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -320,10 +320,55 @@ def recover(s: GameSession, port: int) -> GameSession:
     return new
 
 
+GAME_EXE = "LegendsOfIdleon.exe"
+# Windows creation flags: the game gets no console of its own and isn't in ours, so its log lines
+# (achievements, Steam, Chromium) don't fill this window, and Ctrl+C here doesn't kill the game.
+DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
 def game_running() -> bool:
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq LegendsOfIdleon.exe", "/NH"],
+    out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/NH"],
                          capture_output=True, text=True).stdout
-    return "LegendsOfIdleon.exe" in out
+    return GAME_EXE in out
+
+
+def start_game(args: list[str], cwd: Path) -> subprocess.Popen:
+    return subprocess.Popen(args, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=DETACHED, close_fds=True)
+
+
+def listening_pid(netstat: str, port: int) -> int | None:
+    """PID listening on 127.0.0.1:port (or any address) in `netstat -ano -p TCP` output."""
+    for line in netstat.splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[0] == "TCP" and parts[3] == "LISTENING"
+                and parts[1].rsplit(":", 1)[-1] == str(port)):
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def port_owner(port: int) -> str | None:
+    """Image name of the process listening on the port, or None if nothing is / it can't be told."""
+    try:
+        pid = listening_pid(subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                                           text=True).stdout, port)
+        if pid is None:
+            return None
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+    return out.split(",")[0].strip('"') if out.startswith('"') else None
+
+
+def port_is_the_game(port: int) -> bool:
+    """Only ever send patches to Idleon: something else (a browser or another app started with a
+    debugging port) may be on that port, and the launcher would run its code there."""
+    owner = port_owner(port)
+    return owner is not None and owner.lower() == GAME_EXE.lower()
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -354,8 +399,8 @@ def run(argv: list[str] | None = None) -> int:
     ap.add_argument("--log-dir", type=Path, default=Path("idleon-perf-logs"),
                     help="where the memory logs and crashes.log go (default: ./idleon-perf-logs)")
     ap.add_argument("--port", type=int, default=9222)
-    ap.add_argument("--js-flags", default="--max-old-space-size=12288",
-                    help="V8 flags passed on launch (default matches the usual Steam launch option)")
+    ap.add_argument("--js-flags", default="",
+                    help="V8 flags passed on launch, e.g. --max-old-space-size=4096 (default: none)")
     ap.add_argument("--exe", type=Path, help="path to LegendsOfIdleon.exe (default: found via Steam)")
     ap.add_argument("--chrome-arg", action="append", default=[], metavar="FLAG",
                     help="extra Chromium switch for the launch, repeatable "
@@ -363,6 +408,10 @@ def run(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     recycle = not a.no_recycle_patch
 
+    if (page_ws_url(a.port) or browser_ws_url(a.port)) and not port_is_the_game(a.port):
+        print(f"Something other than Idleon is using port {a.port}. Close it or pick another port "
+              "with --port; idleon-perf only connects to the game.")
+        return 1
     if page_ws_url(a.port):
         print(f"Attaching to the running game on port {a.port}.")
     elif browser_ws_url(a.port):
@@ -379,7 +428,7 @@ def run(argv: list[str] | None = None) -> int:
             print("Couldn't find LegendsOfIdleon.exe; pass --exe.")
             return 1
         print(f"Starting {exe}")
-        subprocess.Popen(launch_args(exe, a.port, a.js_flags, a.chrome_arg), cwd=str(exe.parent))
+        start_game(launch_args(exe, a.port, a.js_flags, a.chrome_arg), exe.parent)
 
     s = GameSession(connect(a.port, timeout=90))
     s.cdp.call("Performance.enable")

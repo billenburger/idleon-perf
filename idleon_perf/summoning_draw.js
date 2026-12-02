@@ -15,7 +15,8 @@
 //     term already reaches ur + er is skipped without the call. Others take the game's own test
 //     (live hp, the game's DistanceEqn) in the same order, so the same enemy is chosen. The game's
 //     loop then starts at that enemy and runs its own code for the hit.
-// Every 64th unit is also scanned the original way and compared (self.__perfHits.mismatches).
+// Every 64th unit is also scanned the original way and compared (self.__perfHits.mismatches);
+// one mismatch turns the fast path off for the rest of the session.
 //
 // Compiled at global scope by the launcher (see compiled_at_global): __RESOLVE__ evaluates a name
 // in the game's module scope, from the paused Engine.onUpdate frame. The copy is compiled with
@@ -71,7 +72,7 @@
     if ((__st.units & 63) === 0) {
       __st.checks++;
       const want = __slow(u, E);
-      if (want !== found) { __st.mismatches++; __st.lastMismatch = [want, found, n]; return 0; }
+      if (want !== found) { __st.mismatches++; __st.lastMismatch = [want, found, n]; __st.on = false; return 0; }
     }
     if (found === n && n > 0) self_._DL2 = E[n - 1];   // what the full scan leaves behind
     return found;

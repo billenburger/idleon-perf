@@ -201,3 +201,59 @@ def test_image_sweep_removes_only_old_unreferenced_hidden_images(tmp_path):
     assert out["removed"] == 400 and out["sweepRemoved"] == 400
     assert out["left"] == [1000, 1001, 2000]
     assert out["skippedIdle"] == 1 and out["pendingAfterNew"] == 1
+
+
+
+
+NETSTAT = """
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1180
+  TCP    127.0.0.1:9222         0.0.0.0:0              LISTENING       18476
+  TCP    127.0.0.1:9222         127.0.0.1:50211        ESTABLISHED     18476
+  TCP    127.0.0.1:50211        127.0.0.1:9222         ESTABLISHED     5452
+  TCP    [::]:49664             [::]:0                 LISTENING       1032
+"""
+
+
+def test_listening_pid_finds_the_listener_not_a_client():
+    from idleon_perf.launcher import listening_pid
+    assert listening_pid(NETSTAT, 9222) == 18476
+    assert listening_pid(NETSTAT, 49664) == 1032
+    assert listening_pid(NETSTAT, 50211) is None      # only a client connection, nobody listening
+    assert listening_pid(NETSTAT, 9333) is None
+
+
+def test_the_game_starts_detached_with_its_output_discarded(monkeypatch):
+    import subprocess
+    import idleon_perf.launcher as launcher
+    seen = {}
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda args, **kw: seen.update(kw) or "proc")
+    assert launcher.start_game(["Game.exe"], Path(".")) == "proc"
+    for stream in ("stdin", "stdout", "stderr"):
+        assert seen[stream] is subprocess.DEVNULL
+    if os.name == "nt":
+        assert seen["creationflags"] & subprocess.DETACHED_PROCESS
+
+
+def test_refuses_to_patch_a_port_that_is_not_the_game(monkeypatch, capsys):
+    import idleon_perf.launcher as launcher
+    monkeypatch.setattr(launcher, "page_ws_url", lambda port: "ws://127.0.0.1/devtools/page/x")
+    monkeypatch.setattr(launcher, "port_owner", lambda port: "chrome.exe")
+    monkeypatch.setattr(launcher, "connect", lambda *a, **k: pytest.fail("connected to a foreign port"))
+    assert launcher.run([]) == 1
+    assert "other than Idleon" in capsys.readouterr().out
+
+
+def test_no_personal_v8_flags_by_default(monkeypatch):
+    import idleon_perf.launcher as launcher
+    seen = {}
+    monkeypatch.setattr(launcher, "page_ws_url", lambda port: None)
+    monkeypatch.setattr(launcher, "browser_ws_url", lambda port: None)
+    monkeypatch.setattr(launcher, "game_running", lambda: False)
+    monkeypatch.setattr(launcher, "start_game", lambda args, cwd: seen.setdefault("args", args))
+    monkeypatch.setattr(launcher, "connect", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
+    with pytest.raises(SystemExit):
+        launcher.run(["--exe", __file__])
+    assert not any(a.startswith("--js-flags") for a in seen["args"])

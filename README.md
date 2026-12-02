@@ -79,8 +79,8 @@ To install it as a command instead (`idleon-perf ...`): `py -m pip install .`
 --log-dir PATH        where the logs go (default .\idleon-perf-logs)
 --exe PATH            path to LegendsOfIdleon.exe if it isn't found through Steam
 --port N              debugging port (default 9222)
---js-flags FLAGS      V8 flags for the launch (default --max-old-space-size=12288,
-                      a heap *limit*, not an allocation)
+--js-flags FLAGS      V8 flags for the launch (default none), e.g.
+                      --max-old-space-size=4096 (a heap *limit*, not an allocation)
 --chrome-arg FLAG     extra Chromium switch, repeatable
 ```
 
@@ -122,13 +122,24 @@ the `memory-*.csv` from that run. The folder is created where you start
 
 ## Safety
 
-- **While it runs, any program on your PC can control the game page** through
-  the debugging port. It only listens on 127.0.0.1, so other machines can't
-  reach it. Don't run it alongside software you don't trust.
+- **While the game runs, any program on your PC can control the game page**
+  through the debugging port. That lasts until you close the game, even if
+  you close `idleon-perf` first. The port only listens on 127.0.0.1, so other
+  machines can't reach it. Don't run it alongside software you don't trust,
+  and start the game normally from Steam when you don't need the patches.
+- **It only ever connects to Idleon.** Before patching, it checks that the
+  program on the debugging port is `LegendsOfIdleon.exe`. If a browser or
+  another app is using that port, it stops and says so.
 - Game files are never modified. Everything is applied in memory over the
   debugging connection and disappears when the game closes.
 - After a game update, `idleon-perf` looks for the exact code it patches. If
   that code changed, it refuses to patch and says so, instead of guessing.
+- **The summoning patches check themselves.** They regularly recompute a
+  value the game's own way and compare. One mismatch turns that patch off for
+  the rest of the session, so the game goes back to its own code.
+- The game runs detached from the `idleon-perf` window. Its log output isn't
+  shown, and closing or pressing Ctrl+C in that window doesn't close the game.
+- This is a third-party tool. Using it is your own decision, and your own risk.
 
 ## Tests
 
