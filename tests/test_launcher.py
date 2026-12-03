@@ -237,21 +237,132 @@ def test_the_game_starts_detached_with_its_output_discarded(monkeypatch):
         assert seen["creationflags"] & subprocess.DETACHED_PROCESS
 
 
-def test_refuses_to_patch_a_port_that_is_not_the_game(monkeypatch, capsys):
+GERMAN_NETSTAT = """
+Aktive Verbindungen
+
+  Proto  Lokale Adresse         Remoteadresse          Status           PID
+  TCP    127.0.0.1:9222         0.0.0.0:0              ABHÖREN          18476
+  TCP    127.0.0.1:9222         127.0.0.1:50211        HERGESTELLT      18476
+"""
+
+
+def test_listening_ports_reads_translated_netstat():
+    from idleon_perf.launcher import listening_ports
+    assert listening_ports(GERMAN_NETSTAT) == {9222: 18476}
+    assert listening_ports(NETSTAT) == {135: 1180, 9222: 18476, 49664: 1032}
+
+
+def test_parse_game_pids_reads_tasklist_csv():
+    from idleon_perf.launcher import parse_game_pids
+    csv_text = ('"LegendsOfIdleon.exe","18476","Console","1","312,004 K"\n'
+                '"LegendsOfIdleon.exe","20112","Console","1","98,120 K"\n'
+                '"chrome.exe","999","Console","1","10 K"\n')
+    assert parse_game_pids(csv_text) == {18476, 20112}
+    assert parse_game_pids("INFO: No tasks are running which match the specified criteria.") == set()
+
+
+def test_choose_port_only_attaches_to_the_game():
+    from idleon_perf.launcher import choose_port
+    game = {18476, 20112}
+    assert choose_port(None, {9222: 18476}, game) == ("attach", 9222)
+    assert choose_port(None, {9230: 20112}, game) == ("attach", 9230)      # started with --port 9230
+    assert choose_port(9230, {9222: 18476, 9230: 18476}, game) == ("attach", 9230)
+    assert choose_port(None, {135: 1180}, game) == ("closed", None)        # running, no port
+    assert choose_port(None, {}, set()) == ("start", 9222)
+    # a browser (or anything else) on 9222 is never attached to; the game starts on a free port
+    assert choose_port(None, {9222: 777, 9223: 778}, set()) == ("start", 9224)
+    assert choose_port(9222, {9222: 777}, set()) == ("busy", 9222)
+    assert choose_port(9300, {9222: 777}, set()) == ("start", 9300)
+
+
+def test_a_foreign_port_is_never_patched(monkeypatch, capsys):
     import idleon_perf.launcher as launcher
-    monkeypatch.setattr(launcher, "page_ws_url", lambda port: "ws://127.0.0.1/devtools/page/x")
-    monkeypatch.setattr(launcher, "port_owner", lambda port: "chrome.exe")
+    monkeypatch.setattr(launcher, "scan_ports", lambda: ({9222: 777}, set()))
     monkeypatch.setattr(launcher, "connect", lambda *a, **k: pytest.fail("connected to a foreign port"))
-    assert launcher.run([]) == 1
-    assert "other than Idleon" in capsys.readouterr().out
+    monkeypatch.setattr(launcher, "start_game", lambda *a: pytest.fail("started on a taken port"))
+    assert launcher.run(["--port", "9222"]) == 1
+    assert "in use by another program" in capsys.readouterr().out
+
+
+def test_starts_on_a_free_port_when_9222_is_taken(monkeypatch):
+    import idleon_perf.launcher as launcher
+    seen = {}
+    monkeypatch.setattr(launcher, "scan_ports", lambda: ({9222: 777}, set()))
+    monkeypatch.setattr(launcher, "start_game", lambda args, cwd: seen.setdefault("args", args))
+    monkeypatch.setattr(launcher, "connect", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
+    with pytest.raises(SystemExit):
+        launcher.run(["--exe", __file__])
+    assert "--remote-debugging-port=9223" in seen["args"]
+
+
+def test_stops_if_the_port_is_not_the_game_after_launch(monkeypatch, capsys):
+    import idleon_perf.launcher as launcher
+    seen = []
+
+    class FakeCDP:
+        def close(self):
+            seen.append("closed")
+
+        def call(self, *a, **k):
+            pytest.fail("used a connection to a port that isn't the game")
+    monkeypatch.setattr(launcher, "scan_ports", lambda: ({}, set()))
+    monkeypatch.setattr(launcher, "start_game", lambda args, cwd: None)
+    monkeypatch.setattr(launcher, "connect", lambda *a, **k: FakeCDP())
+    monkeypatch.setattr(launcher, "port_is_the_game", lambda port: False)
+    assert launcher.run(["--exe", __file__]) == 1
+    assert seen == ["closed"] and "Stopping without patching" in capsys.readouterr().out
+
+
+def test_cdp_only_connects_to_this_pc(monkeypatch):
+    from idleon_perf.cdp import CDP, CDPError
+    monkeypatch.setattr("socket.create_connection", lambda *a, **k: pytest.fail("opened a socket"))
+    for url in ("ws://203.0.113.5:9222/devtools/page/x", "ws://evil.example:9222/devtools/page/x",
+                "http://127.0.0.1:9222/x"):
+        with pytest.raises(CDPError):
+            CDP(url)
+
+
+def test_no_address_outside_this_pc_in_the_package():
+    """Tripwire: every URL in the shipped code points at 127.0.0.1."""
+    import idleon_perf.launcher as launcher
+    pkg = Path(launcher.__file__).parent
+    for f in sorted(pkg.glob("*.py")) + sorted(pkg.glob("*.js")):
+        if f.name == "build_release.py":
+            continue
+        for m in re.finditer(r"\b(?:https?|wss?)://([^\s\"'/:]*)", f.read_text(encoding="utf-8")):
+            assert m.group(1) in ("", "127.0.0.1"), (f.name, m.group(0))
+
+
+def test_tidy_hides_the_user_name(monkeypatch):
+    import idleon_perf.launcher as launcher
+    monkeypatch.setattr(launcher.Path, "home", staticmethod(lambda: Path(r"C:\Users\Someone")))
+    assert (launcher.tidy(r"C:\Users\Someone\Desktop\idleon-perf\idleon-perf-logs")
+            == r"%USERPROFILE%\Desktop\idleon-perf\idleon-perf-logs")
+    assert launcher.tidy(r"D:\SteamLibrary\x.exe") == r"D:\SteamLibrary\x.exe"
+
+
+def test_check_changes_nothing(monkeypatch, capsys):
+    import idleon_perf.launcher as launcher
+    monkeypatch.setattr(launcher, "scan_ports", lambda: ({}, set()))
+    monkeypatch.setattr(launcher, "start_game", lambda *a: pytest.fail("--check started the game"))
+    monkeypatch.setattr(launcher, "connect", lambda *a, **k: pytest.fail("--check connected"))
+    assert launcher.run(["--check", "--exe", __file__]) == 0
+    out = capsys.readouterr().out
+    assert "would start it" in out and "Nothing was changed" in out
+
+
+def test_unexpected_errors_explain_themselves(monkeypatch, capsys):
+    import idleon_perf.launcher as launcher
+    monkeypatch.setattr(launcher, "scan_ports", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert launcher.run([]) == 2
+    out = capsys.readouterr()
+    assert "unexpected error" in out.out and "boom" in out.err
 
 
 def test_no_personal_v8_flags_by_default(monkeypatch):
     import idleon_perf.launcher as launcher
     seen = {}
-    monkeypatch.setattr(launcher, "page_ws_url", lambda port: None)
-    monkeypatch.setattr(launcher, "browser_ws_url", lambda port: None)
-    monkeypatch.setattr(launcher, "game_running", lambda: False)
+    monkeypatch.setattr(launcher, "scan_ports", lambda: ({}, set()))
     monkeypatch.setattr(launcher, "start_game", lambda args, cwd: seen.setdefault("args", args))
     monkeypatch.setattr(launcher, "connect", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
     with pytest.raises(SystemExit):

@@ -1,6 +1,12 @@
 # idleon-perf
 
+[![Tests](https://github.com/billenburger/idleon-perf/actions/workflows/ci.yml/badge.svg)](https://github.com/billenburger/idleon-perf/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/billenburger/idleon-perf)](https://github.com/billenburger/idleon-perf/releases/latest)
+
 Makes the Steam version of Legends of Idleon run a lot smoother on Windows.
+
+**[Download the latest release](https://github.com/billenburger/idleon-perf/releases/latest)**
+(the `idleon-perf-X.Y.Z.zip` file), then follow [Using it](#using-it).
 
 The client is an Electron app running a Stencyl game, and it leaves a lot on the
 table: it redraws on every monitor refresh, draws everything through Canvas 2D,
@@ -63,16 +69,22 @@ with the game, that patch turns itself off for the rest of the session.
 
 ## Using it
 
-1. Open Steam, and close Idleon if it's running.
-2. Double-click `idleon-perf.bat`. Or from a terminal in this folder:
+1. Download `idleon-perf-X.Y.Z.zip` from the
+   [Releases page](https://github.com/billenburger/idleon-perf/releases/latest) and unzip it
+   anywhere (right-click, Extract All).
+2. Open Steam, and close Idleon if it's running.
+3. Double-click `idleon-perf.bat`. Or from a terminal in this folder:
 
    ```
    py -m idleon_perf
    ```
 
    It finds the game through Steam, launches it and patches it.
-3. Leave the window open while you play. It re-applies everything if the page
-   reloads (Ctrl+R) and closes itself when the game does.
+4. When it says `Ready`, leave the window open while you play. It re-applies
+   everything if the page reloads (Ctrl+R) and closes itself when the game does.
+
+To start it from your desktop, right-click `idleon-perf.bat` and pick Send to,
+Desktop (create shortcut).
 
 The first time it patches, the page reloads once to switch over to WebGL. If
 anything looks off (a missing or dim sprite, a blank menu), close the game and
@@ -102,8 +114,9 @@ If you'd rather have it as a command (`idleon-perf ...`): `py -m pip install .`
 --no-crash-watch      no memory log, crash report or auto-reload
 --log-dir PATH        where logs go (default .\idleon-perf-logs)
 --exe PATH            path to LegendsOfIdleon.exe if Steam can't find it
---port N              debugging port (default 9222)
+--port N              debugging port (default 9222, or the next free one)
 --chrome-arg FLAG     extra Chromium switch, repeatable
+--check               check Python, the game and the port, change nothing
 ```
 
 When idleon-perf launches the game, your Steam launch options for Idleon don't
@@ -137,24 +150,50 @@ instead of white) and reloads for those.
 If you hit a white screen, open an issue and attach `crashes.log` and that run's
 `memory-*.csv`. The logs folder gets created wherever you started idleon-perf.
 
-## Safety
+## Is it safe?
 
-The important one: **while the game is running with the debugging port open, any
+I've tried to make it as easy to trust as a third-party tool can be.
+[SECURITY.md](SECURITY.md) has the full list. The short version:
+
+- **You can read all of it.** Plain Python and JavaScript, no .exe, no
+  installer, no admin rights, nothing outside Python's standard library.
+- **It never goes online.** Every connection is to 127.0.0.1. The code refuses
+  anything else, and a test fails the build if an outside address ever shows up.
+- **It only touches Idleon.** Before patching it checks the program on the port
+  is actually `LegendsOfIdleon.exe`. If it's a browser or anything else, it stops
+  and tells you.
+- **Your save, account and game files are never touched.** It's all in memory
+  and gone when the game closes.
+- **After a game update** it looks for the exact code it patches. If that code
+  changed, it won't patch it and says so, instead of guessing.
+- **The download is what's in this repo.** Release zips are built by GitHub
+  Actions straight from the tagged source and come with a SHA-256 checksum and
+  a signed build record. SECURITY.md shows how to check them.
+
+The one real risk: **while the game is running with the debugging port open, any
 program on your PC can control the game page.** That stays true until you close
 the game, even if you've already closed idleon-perf. The port only listens on
 127.0.0.1, so nothing outside your PC can get to it. Don't run it next to
 software you don't trust, and just launch normally from Steam when you don't
 need it.
 
-Other things worth knowing:
-- It will only ever connect to Idleon. Before patching it checks the program on
-  the port is actually `LegendsOfIdleon.exe`, and if it's a browser or anything
-  else it stops and tells you.
-- Game files are never modified. It's all in memory and gone when the game closes.
-- After a game update it looks for the exact code it patches. If that code
-  changed, it won't patch it and says so, instead of guessing.
-- The game runs separately from the idleon-perf window, so the game's log spam
-  doesn't show up there, and closing that window won't close the game.
+## Troubleshooting
+
+Run `idleon-perf.bat --check` first. It says what it found and changes nothing,
+and its output is the most useful thing to paste into an issue.
+
+- **"Python isn't installed"**: install it from
+  [python.org](https://www.python.org/downloads/) and tick "Add python.exe to
+  PATH" on the installer's first screen.
+- **Windows warns about running the .bat**: that's because it came from the
+  internet. Click Run, or before unzipping, right-click the zip, Properties, tick
+  Unblock.
+- **"Idleon is running without the debugging port"**: the game was started from
+  Steam. Close it and start idleon-perf; it starts the game itself.
+- **The game looks wrong** (a missing or dim sprite, a blank menu): close the
+  game and run `idleon-perf.bat --canvas`, then open an issue with what you saw.
+- The game runs separately from the idleon-perf window, so closing that window
+  won't close the game, and the game's own log output doesn't show up there.
 
 ## Tests
 

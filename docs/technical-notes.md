@@ -510,7 +510,11 @@ Script: the session scratchpad's `bench.py` (not kept in the repo).
 1. Starts `LegendsOfIdleon.exe` with `--remote-debugging-port=9222
    --remote-debugging-address=127.0.0.1` (Steam must be running; the Steam
    launch options are not used), or attaches if it is already running with
-   the port. **While it runs, any local program can control the game page.**
+   the port. If another program holds 9222 the game gets the next free port;
+   only a port `LegendsOfIdleon.exe` itself listens on is ever attached to
+   (netstat + tasklist, checked again after launch), and `idleon_perf/cdp.py` refuses
+   any non-loopback address. **Until the game closes, any local program can
+   control the game page.**
 2. Reads N.js through `Debugger.getScriptSource`, finds `Engine.onUpdate`
    by a structural regex (`ENGINE_ANCHOR`; refuses to guess if a game update
    changes it), pauses there once for a few ms and runs `idleon_perf/patches.js`

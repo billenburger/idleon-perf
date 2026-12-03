@@ -1,0 +1,62 @@
+# Builds and publishes a release when a version tag (v0.12.0, ...) is pushed: runs the tests,
+# zips the tagged source, writes SHA256SUMS.txt, signs a build provenance attestation for the zip
+# and creates the GitHub release with the changelog entry as its notes. Nothing is built anywhere
+# else, so every download on the Releases page comes from this run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write        # create the release
+      id-token: write        # sign the provenance attestation
+      attestations: write    # store it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run the tests
+        run: |
+          python -m pip install --disable-pip-version-check pytest
+          python -m pytest -q
+
+      - name: Check the tag matches the version
+        shell: bash
+        run: |
+          v=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "tag is $GITHUB_REF_NAME but pyproject.toml says $v"; exit 1
+          fi
+
+      - name: Build the zip and its checksum
+        shell: bash
+        run: |
+          name="idleon-perf-${GITHUB_REF_NAME#v}"
+          git archive --format=zip --prefix="$name/" -o "$name.zip" HEAD
+          sha256sum "$name.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: idleon-perf-*.zip
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/release_notes.py "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" idleon-perf-*.zip SHA256SUMS.txt \
+            --title "idleon-perf ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

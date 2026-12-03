@@ -16,8 +16,13 @@ import time
 import urllib.request
 
 
-def list_targets(port: int, host: str = "127.0.0.1", timeout: float = 2.0) -> list[dict]:
-    with urllib.request.urlopen(f"http://{host}:{port}/json/list", timeout=timeout) as r:
+# Everything idleon-perf connects to is on this PC. The DevTools addresses come from the game's
+# own /json answers, so CDP() checks them too rather than trusting them.
+LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
+
+
+def list_targets(port: int, timeout: float = 2.0) -> list[dict]:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=timeout) as r:
         return json.load(r)
 
 
@@ -32,10 +37,10 @@ def page_ws_url(port: int) -> str | None:
     return None
 
 
-def browser_ws_url(port: int, host: str = "127.0.0.1") -> str | None:
+def browser_ws_url(port: int) -> str | None:
     """The browser target's websocket (SystemInfo, Target domains), or None if it's not up."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/json/version", timeout=2.0) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2.0) as r:
             return json.load(r).get("webSocketDebuggerUrl")
     except OSError:
         return None
@@ -107,9 +112,12 @@ class CDP:
     swallows an event another caller is waiting for (see ``wait_event``)."""
 
     def __init__(self, ws_url: str, timeout: float = 30.0):
-        assert ws_url.startswith("ws://"), ws_url
+        if not ws_url.startswith("ws://"):
+            raise CDPError(f"not a DevTools websocket address: {ws_url!r}")
         hostport, path = ws_url[5:].split("/", 1)
         host, port = hostport.rsplit(":", 1)
+        if host not in LOOPBACK:
+            raise CDPError(f"refusing to connect to {host}: idleon-perf only talks to this PC")
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall(

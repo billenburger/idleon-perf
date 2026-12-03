@@ -11,18 +11,22 @@ Nothing on disk is modified: the game is launched with Chrome's remote-debugging
 127.0.0.1) and the patches are applied in memory over that connection. Leave this running —
 it re-applies the patches if the page reloads (Ctrl+R) and exits when the game closes.
 
-While it runs, any program on this PC can connect to that port and control the game page.
+Until the game closes, any program on this PC can connect to that port and control the game page.
 Measurements and reasoning: docs/technical-notes.md.
 """
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 if __package__:   # `python -m idleon_perf.launcher`, the console script, or the standalone idleon_perf package
@@ -33,7 +37,7 @@ else:             # run as a plain script
     from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
     from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 11
+VERSION = 12
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -321,15 +325,23 @@ def recover(s: GameSession, port: int) -> GameSession:
 
 
 GAME_EXE = "LegendsOfIdleon.exe"
+DEFAULT_PORT = 9222
 # Windows creation flags: the game gets no console of its own and isn't in ours, so its log lines
 # (achievements, Steam, Chromium) don't fill this window, and Ctrl+C here doesn't kill the game.
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
-def game_running() -> bool:
-    out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/NH"],
-                         capture_output=True, text=True).stdout
-    return GAME_EXE in out
+def release() -> str:
+    return f"0.{VERSION}.0"
+
+
+def tidy(path) -> str:
+    """A path for the console with the user's profile folder shortened, so a pasted log or a
+    screenshot doesn't carry their Windows user name."""
+    text, home = str(path), str(Path.home())
+    if home and text.lower().startswith(home.lower()):
+        return "%USERPROFILE%" + text[len(home):]
+    return text
 
 
 def start_game(args: list[str], cwd: Path) -> subprocess.Popen:
@@ -337,41 +349,146 @@ def start_game(args: list[str], cwd: Path) -> subprocess.Popen:
                             stderr=subprocess.DEVNULL, creationflags=DETACHED, close_fds=True)
 
 
-def listening_pid(netstat: str, port: int) -> int | None:
-    """PID listening on 127.0.0.1:port (or any address) in `netstat -ano -p TCP` output."""
+def listening_ports(netstat: str) -> dict[int, int]:
+    """{port: pid} for every TCP socket listening in `netstat -ano -p TCP` output.
+
+    A listening socket is told by its foreign address (0.0.0.0:0 / [::]:0) as well as by the
+    State column, because Windows translates that column ("ABHÖREN", "ÉCOUTE", ...)."""
+    found: dict[int, int] = {}
     for line in netstat.splitlines():
         parts = line.split()
-        if (len(parts) >= 5 and parts[0] == "TCP" and parts[3] == "LISTENING"
-                and parts[1].rsplit(":", 1)[-1] == str(port)):
+        if len(parts) < 5 or parts[0] != "TCP":
+            continue
+        if parts[3] != "LISTENING" and parts[2] not in ("0.0.0.0:0", "[::]:0"):
+            continue
+        try:
+            found.setdefault(int(parts[1].rsplit(":", 1)[-1]), int(parts[-1]))
+        except ValueError:
+            pass
+    return found
+
+
+def listening_pid(netstat: str, port: int) -> int | None:
+    """PID listening on 127.0.0.1:port (or any address) in `netstat -ano -p TCP` output."""
+    return listening_ports(netstat).get(port)
+
+
+def parse_game_pids(tasklist_csv: str) -> set[int]:
+    """PIDs of the game's processes in `tasklist /FO CSV /NH` output."""
+    pids = set()
+    for row in csv.reader(io.StringIO(tasklist_csv)):
+        if len(row) >= 2 and row[0].lower() == GAME_EXE.lower():
             try:
-                return int(parts[4])
+                pids.add(int(row[1]))
             except ValueError:
-                return None
-    return None
+                pass
+    return pids
 
 
-def port_owner(port: int) -> str | None:
-    """Image name of the process listening on the port, or None if nothing is / it can't be told."""
+def _run_quiet(args: list[str]) -> str:
     try:
-        pid = listening_pid(subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
-                                           text=True).stdout, port)
-        if pid is None:
-            return None
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                             capture_output=True, text=True).stdout.strip()
+        return subprocess.run(args, capture_output=True, text=True, errors="replace").stdout
     except OSError:
-        return None
+        return ""
+
+
+def game_pids() -> set[int]:
+    return parse_game_pids(_run_quiet(["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/NH", "/FO", "CSV"]))
+
+
+def scan_ports() -> tuple[dict[int, int], set[int]]:
+    """({port: pid} of everything listening on TCP, the game's PIDs)."""
+    return listening_ports(_run_quiet(["netstat", "-ano", "-p", "TCP"])), game_pids()
+
+
+def process_name(pid: int) -> str | None:
+    out = _run_quiet(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"]).strip()
     return out.split(",")[0].strip('"') if out.startswith('"') else None
+
+
+def choose_port(requested: int | None, listening: dict[int, int], game: set[int]) -> tuple[str, int | None]:
+    """What to do about the debugging port. Returns (action, port):
+
+    - ("attach", p): the game is running and listening on p (``requested`` if it's one of them).
+    - ("closed", None): the game is running without a debugging port.
+    - ("busy", p): the game isn't running and the ``requested`` port belongs to another program.
+    - ("start", p): start the game on p, ``requested`` or 9222 or the next port nobody uses.
+    Only ports the game's own processes listen on are ever attached to: another program with a
+    debugging port (a browser, an editor) would otherwise get the patches."""
+    mine = sorted(p for p, pid in listening.items() if pid in game)
+    if mine:
+        for p in (requested, DEFAULT_PORT):
+            if p in mine:
+                return "attach", p
+        return "attach", mine[0]
+    if game:
+        return "closed", None
+    if requested is not None:
+        return ("busy", requested) if requested in listening else ("start", requested)
+    port = DEFAULT_PORT
+    while port in listening:
+        port += 1
+    return "start", port
 
 
 def port_is_the_game(port: int) -> bool:
     """Only ever send patches to Idleon: something else (a browser or another app started with a
     debugging port) may be on that port, and the launcher would run its code there."""
-    owner = port_owner(port)
-    return owner is not None and owner.lower() == GAME_EXE.lower()
+    listening, game = scan_ports()
+    return listening.get(port) in game
+
+
+def check(a) -> int:
+    """--check: report what idleon-perf would do, change nothing."""
+    ok = sys.version_info >= (3, 10)
+    print(f"Python {platform.python_version()}: " + ("OK" if ok else "too old, idleon-perf needs 3.10 or newer"))
+    exe = a.exe or find_game_exe()
+    if exe and exe.exists():
+        print(f"Game: {tidy(exe)}")
+    else:
+        print("Game: not found through Steam. Pass its location with --exe PATH.")
+    listening, game = scan_ports()
+    action, port = choose_port(a.port, listening, game)
+    if action == "attach":
+        state = None
+        try:
+            url = page_ws_url(port)
+            if url:
+                c = CDP(url, timeout=5)
+                try:
+                    state = GameSession(c).state()
+                finally:
+                    c.close()
+        except (CDPError, OSError):
+            pass
+        patched = (f"patched by idleon-perf 0.{state['version']}.0" if state and state.get("version")
+                   else "not patched yet")
+        print(f"Running: yes, debugging port 127.0.0.1:{port}, {patched}.")
+    elif action == "closed":
+        print("Running: yes, but WITHOUT the debugging port. Close the game, then start idleon-perf; "
+              "it starts the game itself.")
+    elif action == "busy":
+        print(f"Running: no. Port {port} is taken by {process_name(listening[port]) or 'another program'}; "
+              "leave --port out and idleon-perf picks a free one.")
+    else:
+        print(f"Running: no. idleon-perf would start it with the debugging port on 127.0.0.1:{port}.")
+    print("Nothing was changed.")
+    return 0 if ok else 1
 
 
 def run(argv: list[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except Exception:   # last resort, so the window explains itself instead of vanishing
+        print()
+        print("idleon-perf stopped on an unexpected error. The game itself is fine; close it and start "
+              "again through idleon-perf if anything looks wrong. If this keeps happening, please open "
+              "an issue on GitHub with the text below:")
+        traceback.print_exc()
+        return 2
+
+
+def _run(argv: list[str] | None) -> int:
     ap = argparse.ArgumentParser(prog="idleon-perf", description=__doc__.split("\n\n")[0])
     ap.add_argument("--fps", type=float, default=60, help="draw-rate cap; 0 = game default (default 60)")
     ap.add_argument("--no-recycle-patch", action="store_true", help="skip the Engine.recycleActor patch")
@@ -398,50 +515,65 @@ def run(argv: list[str] | None = None) -> int:
                     help="record white-screen crashes but don't reload the page (press Ctrl+R yourself)")
     ap.add_argument("--log-dir", type=Path, default=Path("idleon-perf-logs"),
                     help="where the memory logs and crashes.log go (default: ./idleon-perf-logs)")
-    ap.add_argument("--port", type=int, default=9222)
-    ap.add_argument("--js-flags", default="",
-                    help="V8 flags passed on launch, e.g. --max-old-space-size=4096 (default: none)")
+    ap.add_argument("--port", type=int, default=None,
+                    help=f"debugging port (default: {DEFAULT_PORT}, or the next free one)")
+    ap.add_argument("--js-flags", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--check", action="store_true",
+                    help="check Python, the game and the debugging port, change nothing, and exit")
     ap.add_argument("--exe", type=Path, help="path to LegendsOfIdleon.exe (default: found via Steam)")
     ap.add_argument("--chrome-arg", action="append", default=[], metavar="FLAG",
                     help="extra Chromium switch for the launch, repeatable "
                          "(e.g. --chrome-arg=--disable-accelerated-2d-canvas)")
     a = ap.parse_args(argv)
     recycle = not a.no_recycle_patch
+    print(f"idleon-perf {release()} - patches the game in memory; no files are changed.")
+    if a.check:
+        return check(a)
 
-    if (page_ws_url(a.port) or browser_ws_url(a.port)) and not port_is_the_game(a.port):
-        print(f"Something other than Idleon is using port {a.port}. Close it or pick another port "
-              "with --port; idleon-perf only connects to the game.")
+    action, port = choose_port(a.port, *scan_ports())
+    if action == "busy":
+        print(f"Port {port} is in use by another program. Leave --port out and idleon-perf picks a "
+              "free one.")
         return 1
-    if page_ws_url(a.port):
-        print(f"Attaching to the running game on port {a.port}.")
-    elif browser_ws_url(a.port):
-        print("The game is running but its page is gone (a white screen?). Reloading it.")
-        if not post_ctrl_r():
-            print("Couldn't find the game window; press Ctrl+R in it.")
-    elif game_running():
-        print("Idleon is running without the debugging port. Close it, then run idleon-perf again "
-              "(it starts the game itself).")
+    if action == "closed":
+        print("Idleon is running without the debugging port idleon-perf needs. Close the game, then "
+              "run idleon-perf again; it starts the game for you.")
         return 1
+    a.port = port
+    if action == "attach":
+        if page_ws_url(port):
+            print(f"Attaching to the running game (port {port}).")
+        elif browser_ws_url(port):
+            print("The game is running but its page is gone (a white screen?). Reloading it.")
+            if not post_ctrl_r():
+                print("Couldn't find the game window; press Ctrl+R in it.")
     else:
         exe = a.exe or find_game_exe()
         if not exe or not exe.exists():
-            print("Couldn't find LegendsOfIdleon.exe; pass --exe.")
+            print("Couldn't find LegendsOfIdleon.exe through Steam. Is the game installed? If it is, "
+                  r'pass its location, e.g. idleon-perf.bat --exe "D:\Games\Legends of Idleon\LegendsOfIdleon.exe"')
             return 1
-        print(f"Starting {exe}")
-        start_game(launch_args(exe, a.port, a.js_flags, a.chrome_arg), exe.parent)
+        print(f"Starting Legends of Idleon: {tidy(exe)}")
+        start_game(launch_args(exe, port, a.js_flags, a.chrome_arg), exe.parent)
 
-    s = GameSession(connect(a.port, timeout=90))
+    s = GameSession(connect(port, timeout=90))
+    if not port_is_the_game(port):   # something else grabbed the port before the game did
+        s.cdp.close()
+        print(f"Port {port} isn't the game's. Stopping without patching anything.")
+        return 1
     s.cdp.call("Performance.enable")
-    print("Debugging port open on 127.0.0.1 - local programs can control the game while this runs.")
+    print(f"The game's debugging port is open on 127.0.0.1:{port} until the game closes. Only this "
+          "PC can reach it, but any program on this PC can use it to control the game.")
 
     watch = None
     if not a.no_crash_watch:
         watch = CrashWatch(a.log_dir, lambda: renderer_pids(a.port))
         watch.attach()
-        print(f"Crash watch on: memory log {watch.log.path.resolve()}")
+        print(f"Crash watch on: memory log {tidy(watch.log.path.resolve())}")
 
     prev = None
     last_stats = 0.0
+    ready = False
     webgl = "off" if a.canvas else "untried"
     try:
         while True:
@@ -450,13 +582,13 @@ def run(argv: list[str] | None = None) -> int:
                 if code is not None:
                     time.sleep(1)            # a closing game takes its renderer down first
                     if not browser_ws_url(a.port):
-                        print("The game closed. Exiting.")
+                        print("The game closed, and its debugging port with it. Exiting.")
                         return 0
                     if code == 0:            # replaced by a new renderer, not a crash
                         watch.attach()
                         continue
                     print(time.strftime("%H:%M:%S"), watch.log.crash(code))
-                    print(f"   report: {(watch.log.dir / 'crashes.log').resolve()}")
+                    print(f"   report: {tidy((watch.log.dir / 'crashes.log').resolve())}")
                     if a.no_auto_reload:
                         print("   Press Ctrl+R in the game window to reload it.")
                         s.cdp.close()
@@ -507,6 +639,10 @@ def run(argv: list[str] | None = None) -> int:
                 if action == "failed":
                     print(time.strftime("%H:%M:%S"), "WebGL didn't start on this PC; the game is drawing "
                           "with Canvas 2D (the other patches still apply). Use --canvas to skip the attempt.")
+            # patched and past the one-time WebGL reload: nothing more will happen to the page
+            if not ready and st and st.get("version") == VERSION and webgl in ("ok", "off", "failed"):
+                ready = True
+                print("Ready. Leave this window open while you play; it closes itself when the game does.")
             if not st or st.get("version") != VERSION or st.get("fps") != a.fps:
                 msg = s.apply(a.fps, recycle, not a.no_gl_cache,   # None until the engine runs
                               not a.no_batch, a.atlas, not a.no_summoning_cache,
@@ -527,7 +663,8 @@ def run(argv: list[str] | None = None) -> int:
         print(f"Game connection closed ({e}). Exiting.")
         return 0
     except KeyboardInterrupt:
-        print("Stopped. Patches stay applied until the game restarts or reloads.")
+        print("Stopped. The patches stay on until the game restarts or reloads, and the debugging "
+              "port stays open until you close the game.")
         return 0
 
 
