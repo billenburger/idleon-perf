@@ -21,10 +21,17 @@
   //    removed tasks never ran again in the original either.
   if (args.recycle && !P.__perfRecycle) {
     const origAdd = P.addTask, origRecycle = P.recycleActor;
+    // An actor's list drops finished timers when it reaches twice its live count (at least 64):
+    // amortised O(1) per add. Compacting at a fixed 64 re-filtered on every add once an actor
+    // held 64+ live timers (some hold hundreds), O(n^2) over its life.
     const track = t => {
       if (!t || !t.actor) return;
-      let l = t.actor.__perfTasks || (t.actor.__perfTasks = []);
-      if (l.length >= 64) l = t.actor.__perfTasks = l.filter(x => !x.done);
+      const a = t.actor;
+      let l = a.__perfTasks || (a.__perfTasks = []);
+      if (l.length >= (a.__perfTasksCap || 64)) {
+        l = a.__perfTasks = l.filter(x => !x.done);
+        a.__perfTasksCap = Math.max(64, 2 * l.length);
+      }
       l.push(t);
     };
     for (const t of eng.tasks) track(t);
@@ -38,7 +45,7 @@
         this.tasks = real;
         for (const t of temp) if (t.actor !== e) real.push(t);
         const own = e.__perfTasks;
-        if (own) { for (const t of own) t.done = true; e.__perfTasks = []; }
+        if (own) { for (const t of own) t.done = true; e.__perfTasks = []; e.__perfTasksCap = 0; }
       }
     };
     P.__perfRecycle = { origAdd, origRecycle };

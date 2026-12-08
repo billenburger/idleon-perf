@@ -61,6 +61,13 @@ These two give the same results as the game's own code, just faster. Both keep
 re-checking a sample of their answers the slow way, and if one ever disagrees
 with the game, that patch turns itself off for the rest of the session.
 
+**Alchemy: holding DECANT** (`--no-alchemy-pour` to skip). The longer you hold
+DECANT, the faster it pours, with no limit, and after every single unit the game
+recounted everything you own. About 15 seconds in that recount was all the game
+had time for, and fps fell to 3-4. idleon-perf recounts once per pour step
+instead; a 40-second hold stayed above 100 fps. The result is the game's own,
+and the patch re-checks itself the same way as the summoning ones.
+
 ## Requirements
 
 - Windows, Steam, and the Steam version of Idleon
@@ -109,6 +116,7 @@ If you'd rather have it as a command (`idleon-perf ...`): `py -m pip install .`
 --no-recycle-patch    skip the timer fix
 --no-summoning-cache  leave summoning alone
 --no-image-sweep      skip the spelunking leak cleanup
+--no-alchemy-pour     leave alchemy's DECANT hold alone
 --stats N             print fps / load / actor counts every N seconds
 --no-auto-reload      log white screens but don't reload for you
 --no-crash-watch      no memory log, crash report or auto-reload

@@ -37,7 +37,7 @@ else:             # run as a plain script
     from idleon_perf.cdp import CDP, CDPError, browser_ws_url, page_ws_url, renderer_pids  # noqa: E402
     from idleon_perf.crashwatch import PAGE_SAMPLE_JS, CrashWatch, post_ctrl_r  # noqa: E402
 
-VERSION = 12
+VERSION = 13
 GAME_SCRIPT_RE = r"game/N\.js$"
 PATCH_JS = Path(__file__).with_name("patches.js")
 
@@ -47,6 +47,7 @@ BATCH_JS = Path(__file__).with_name("batch.js")
 SUMMONING_JS = Path(__file__).with_name("summoning.js")
 SUMMONING_DRAW_JS = Path(__file__).with_name("summoning_draw.js")
 IMAGESWEEP_JS = Path(__file__).with_name("imagesweep.js")
+ALCHEMY_POUR_JS = Path(__file__).with_name("alchemy_pour.js")
 
 # Stencyl Engine.onUpdate: `this` is the engine. Matched structurally, not by minified names.
 ENGINE_ANCHOR = re.compile(r"onUpdate:function\((\w+)\)\{var \w+=\(\1=\w+\.getTimer\(\)\)-this\.lastTime")
@@ -95,12 +96,13 @@ def compiled_at_global(src: str, registry: str | None) -> str:
 
 def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry: str | None = None,
                      batch: bool = True, atlas: bool = False, summoning: bool = True,
-                     image_sweep: bool = True) -> str:
+                     image_sweep: bool = True, alchemy_pour: bool = True) -> str:
     """Expression evaluated with `this` = the Stencyl engine; yields a status string.
     The patches that reach into game classes need ``registry``, the Haxe class registry's
-    minified name: sprite ``batch``ing (plus the ``atlas``) and the ``summoning`` patches
-    (stat lookup cache, battle hit-check fast path). ``image_sweep`` removes images the game
-    attached and then lost (the spelunking floor-tile leak)."""
+    minified name: sprite ``batch``ing (plus the ``atlas``), the ``summoning`` patches
+    (stat lookup cache, battle hit-check fast path) and ``alchemy_pour`` (one inventory
+    recount per pour tick while DECANT is held, not one per unit). ``image_sweep`` removes
+    images the game attached and then lost (the spelunking floor-tile leak)."""
     args = json.dumps({"fps": fps, "recycle": recycle, "version": VERSION})
     parts = [PATCH_JS.read_text(encoding="utf-8").replace("__ARGS__", args)]
     if gl_cache:   # only when the stage actually renders through WebGL
@@ -112,6 +114,8 @@ def build_patch_expr(fps: float, recycle: bool, gl_cache: bool = True, registry:
         parts += [SUMMONING_JS.read_text(encoding="utf-8"), SUMMONING_DRAW_JS.read_text(encoding="utf-8")]
     if image_sweep:
         parts.append(IMAGESWEEP_JS.read_text(encoding="utf-8"))
+    if registry and alchemy_pour:
+        parts.append(ALCHEMY_POUR_JS.read_text(encoding="utf-8"))
     return "[\n" + ",\n".join(compiled_at_global(p, registry) for p in parts) + "\n].join('; ')"
 
 
@@ -247,12 +251,13 @@ class GameSession:
             "glLost:(w.__perfGL||{}).lost||0}:null})()")
 
     def apply(self, fps: float, recycle: bool, gl_cache: bool = True, batch: bool = True,
-              atlas: bool = False, summoning: bool = True, image_sweep: bool = True) -> str | None:
+              atlas: bool = False, summoning: bool = True, image_sweep: bool = True,
+              alchemy_pour: bool = True) -> str | None:
         src = self.game_source()
         line, col, _ = find_anchor(src, ENGINE_ANCHOR)
-        registry = class_registry(src) if batch or summoning else None
-        return self.eval_at(line, col, build_patch_expr(fps, recycle, gl_cache, registry,
-                                                        batch, atlas, summoning, image_sweep))
+        registry = class_registry(src) if batch or summoning or alchemy_pour else None
+        return self.eval_at(line, col, build_patch_expr(fps, recycle, gl_cache, registry, batch, atlas,
+                                                        summoning, image_sweep, alchemy_pour))
 
     def reload_with_webgl(self) -> str | None:
         line, col, expr = build_webgl_expr(self.game_source())
@@ -508,6 +513,9 @@ def _run(argv: list[str] | None) -> int:
     ap.add_argument("--no-image-sweep", action="store_true",
                     help="don't remove images the game attached and then lost (the spelunking "
                          "floor-tile leak; see idleon_perf/imagesweep.js)")
+    ap.add_argument("--no-alchemy-pour", action="store_true",
+                    help="leave alchemy's DECANT hold unpatched: one full inventory recount per unit "
+                         "poured (see idleon_perf/alchemy_pour.js)")
     ap.add_argument("--stats", type=float, default=0, metavar="SECONDS", help="print stats every N seconds")
     ap.add_argument("--no-crash-watch", action="store_true",
                     help="don't log memory, record white-screen crashes or reload after them")
@@ -646,7 +654,7 @@ def _run(argv: list[str] | None) -> int:
             if not st or st.get("version") != VERSION or st.get("fps") != a.fps:
                 msg = s.apply(a.fps, recycle, not a.no_gl_cache,   # None until the engine runs
                               not a.no_batch, a.atlas, not a.no_summoning_cache,
-                              not a.no_image_sweep)
+                              not a.no_image_sweep, not a.no_alchemy_pour)
                 if msg:
                     print(time.strftime("%H:%M:%S"), "patched:", msg)
                     prev = None

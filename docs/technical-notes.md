@@ -337,6 +337,63 @@ on its own. `idleon_perf/patches.js` indexes timers per actor and marks them
 timers never ran again in the original either). A/B on the same drop pile:
 3.1 -> 3.8 and 2.6 -> 3.5 fps (+25-35%); timer counts identical either way.
 
+The per-actor list drops finished timers when it reaches twice its live
+count (at least 64). Until 2026-12-07 it compacted at a fixed 64, which
+re-filtered the whole list on every new timer once an actor held 64+ live
+ones (some actors hold hundreds): quadratic over the actor's life.
+
+### Alchemy: holding DECANT (profiled 2026-12-07)
+
+Holding DECANT pours a cauldron's liquid into its Rate, Cap, ... upgrades.
+The pour tick (`ActorEvents_232._event_liquidboosthold`, every 20 ms of
+game time) speeds up for as long as the button is held, with no ceiling:
+tick n pours ceil(n/15)+2 units once it is going, so ~30 s in it is
+~3,000 units a second. Every unit ends with the "z" branch of
+`_customEvent_PostOfficeIMG`, a full recount of everything owned
+(inventory, storage chests, liquids, meals, spices, ...) into two maps:
+0.41 of the 0.48 ms each unit costs.
+
+30-s holds, logged by reading the game's state (pour rate from the liquid
+totals, game time from `Engine.totalElapsedTime`):
+
+| | poured | rate at 25-30 s | main thread at 15 s+ |
+|---|---|---|---|
+| idleon-perf on (60 cap) | 58,821 | 2,929/s | 98-99% |
+| idleon-perf switched off in place (uncapped) | 49,047 | 2,580/s | 97-98% |
+| unpatched game (Canvas 2D, uncapped) | 56,319 | 2,541/s | 99-100% |
+
+So the lag is the game's own and the same with or without idleon-perf.
+The game clock fell ~3 s behind over a 33-s hold (frames over 200 ms are
+cut short), which is why the pour seemed to ramp at different speeds.
+
+`idleon_perf/alchemy_pour.js` skips the "z" recounts inside a pour tick and runs
+one when the tick returns. The recount only reads game state, and nothing
+in a pour tick reads the maps between units, so the maps (and the
+`CountInventory` the recount triggers) end the tick as the game leaves
+them. A getter on the two maps runs a pending recount first if anything
+does read them mid-tick, and any other `PostOfficeIMG` call mid-tick runs it
+first too. Every 64th coalesced recount is run twice and the maps
+compared; a difference turns the patch off. The tick is the `TimedTask`
+the behaviour registered at init with a bound handler, so the patch finds
+it by that bound function and swaps in a wrapper.
+
+Live, in the unpatched game with only this patch added (uncapped, Canvas
+2D), against the unpatched hold above:
+
+| | poured | rate at 25-30 s | fps at 5 / 15 / 25 s |
+|---|---|---|---|
+| unpatched, 35-s hold | 56,319 | 2,541/s | 92 / 13 / 4 |
+| + alchemy_pour.js, 39-s hold | 104,502 | 3,990/s | 178 / 111 / 109 |
+
+124,577 recounts became 1,904; 29 self-checks, 0 mismatches, 0 mid-tick
+reads. The pour itself runs faster because the game clock no longer falls
+behind.
+
+The bubble long-press (`BubbleHoldDown`, from the draw handler `_event_4`)
+is a separate path: one upgrade press per 4 drawn frames once it is going,
+so it follows the draw rate (15/s at the 60 cap). In the unpatched game
+with a 60 cap it added ~4% main thread and didn't grow over a 20-s hold.
+
 ### White screens: crash watch (added 2026-11-27)
 
 Players hit white screens in the grid minigames (spelunking, sushi, sneaking)

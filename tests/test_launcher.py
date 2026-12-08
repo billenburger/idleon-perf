@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from idleon_perf.cdp import decode_frame, encode_frame
-from idleon_perf.launcher import (ENGINE_ANCHOR, IMAGESWEEP_JS, build_patch_expr, build_webgl_expr, class_registry,
+from idleon_perf.launcher import (ALCHEMY_POUR_JS, ENGINE_ANCHOR, IMAGESWEEP_JS, PATCH_JS, build_patch_expr, build_webgl_expr, class_registry,
                            compiled_at_global, find_anchor, launch_args, library_dirs,
                            utf16_position, webgl_step)
 
@@ -75,7 +75,7 @@ def test_patch_expr_class_patches_need_the_registry():
     assert "__perfBatch" not in bare and "__perfSumm" not in bare
     expr = build_patch_expr(60, True, registry="A")
     assert "__perfBatch" in expr and "__perfSumm" in expr and "__perfHits" in expr
-    assert expr.count(".call(this, A, ") == 6         # patches, gl cache, batch, 2x summoning, sweep
+    assert expr.count(".call(this, A, ") == 7         # patches, gl cache, batch, 2x summoning, sweep, pour
     assert expr.rstrip().endswith("].join('; ')")
     assert "__ATLAS__" not in expr and "atlasOn: false" in expr
     assert "atlasOn: true" in build_patch_expr(60, True, registry="A", atlas=True)
@@ -201,6 +201,153 @@ def test_image_sweep_removes_only_old_unreferenced_hidden_images(tmp_path):
     assert out["removed"] == 400 and out["sweepRemoved"] == 400
     assert out["left"] == [1000, 1001, 2000]
     assert out["skippedIdle"] == 1 and out["pendingAfterNew"] == 1
+
+
+RECYCLE_HARNESS = r"""
+const fs = require('fs');
+globalThis.self = globalThis;
+globalThis.HTMLCanvasElement = class {};
+globalThis.document = { createElement() { return {}; } };
+const P = {
+  addTask(t) { this.tasks.push(t); },
+  recycleActor(e) { for (const t of this.tasks) if (t.actor === e) t.done = true; e.recycled = true; },
+  draw() {},
+};
+const eng = Object.create(P);
+eng.tasks = [];
+eng.root = { stage: { window: { application: { __backend: {} }, context: { type: 'webgl' } } } };
+const src = fs.readFileSync(process.argv[2], 'utf8').replace('(this, __ARGS__)', '(this, {"fps": 60, "recycle": true, "version": 1})');
+const msg = new Function('return (\n' + src + '\n)').call(eng);
+let visited = 0;
+const filter = Array.prototype.filter;
+Array.prototype.filter = function (f) { visited += this.length; return filter.call(this, f); };
+const a = {}, b = {};
+for (let i = 0; i < 2000; i++) eng.addTask({ actor: a });                 // 2000 live timers on one actor
+const liveVisits = visited;
+for (let i = 0; i < 3000; i++) { const t = { actor: b }; eng.addTask(t); t.done = true; }   // short-lived
+const maxB = b.__perfTasks.length;
+eng.recycleActor(a);
+Array.prototype.filter = filter;
+console.log(JSON.stringify({ msg, liveVisits, maxB, aDone: eng.tasks.filter(t => t.actor === a && !t.done).length,
+                             aList: a.__perfTasks.length, bAlive: eng.tasks.filter(t => t.actor === b).length }));
+"""
+
+
+def test_recycle_index_is_amortised_for_actors_with_many_timers(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    harness = tmp_path / "harness.js"
+    harness.write_text(RECYCLE_HARNESS, encoding="utf-8")
+    out = json.loads(subprocess.run(["node", str(harness), str(PATCH_JS)], capture_output=True, text=True,
+                                    check=True).stdout)
+    assert "recycleActor patched" in out["msg"]
+    assert out["liveVisits"] < 4 * 2000      # compacting at a fixed 64 walked ~3.9M entries here
+    assert out["maxB"] <= 64                   # finished timers are still dropped
+    assert out["aDone"] == 0 and out["aList"] == 0
+    assert out["bAlive"] == 3000               # another actor's timers untouched by the recycle
+
+
+def test_patch_expr_alchemy_pour_needs_the_registry():
+    assert "__perfPour" in build_patch_expr(60, True, registry="A")
+    assert "__perfPour" not in build_patch_expr(60, True)                        # no registry
+    assert "__perfPour" not in build_patch_expr(60, True, registry="A", alchemy_pour=False)
+
+
+# A stand-in for ActorEvents_232 shaped like the game's code: the pour tick calls decant once per
+# unit, each decant ends with the "z" recount, which rebuilds the two owned-item maps. The same
+# pour runs on an unpatched copy and a patched copy, and everything they end with is compared.
+POUR_HARNESS = r"""
+const fs = require('fs');
+globalThis.self = globalThis;
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const patch = (eng, C) => new Function('__CLASSES__', 'return (\n' + src + '\n)').call(eng, {"scripts.ActorEvents_232": C});
+function makeGame(opts, decant) {
+  const G = { counts: 0 }, log = [];
+  const helper = { shout(m) { if (m === '_customEvent_CountInventory') G.counts++; } };
+  function l() { this.h = {}; }
+  const C = function () { this.liquid = 1000; this.lv = 0; this.level = 0; this.n = 0; this.reads = [];
+    this._TRIGGERtext = ''; this._ItemsAndStorageOWNED = new l; this._JustStorageOWNED = new l; };
+  Object.assign(C.prototype, new Function('G', 'helper', 'l', 'opts', 'log', `return {
+    _event_liquidboosthold: function(e){for(var t=Math.min(this.n++,40),i=0;i<t;i++)this._customEvent_decant()},
+    _customEvent_decant: ${decant || `function(){if(1<=this.liquid){for(this.liquid-=1,this.lv+=1;this.lv>=7;)this.lv-=7,this.level++;this._TRIGGERtext="z",this._customEvent_PostOfficeIMG();opts.read&&0==this.liquid%5&&this.reads.push(this._ItemsAndStorageOWNED.h.Liquid1);opts.other&&0==this.liquid%9&&(this._TRIGGERtext="a",this._customEvent_PostOfficeIMG())}}`},
+    _customEvent_PostOfficeIMG: function(){var e;if(-1!=this._TRIGGERtext.indexOf("a"))log.push(this._ItemsAndStorageOWNED.h.Liquid1);else if(-1!=this._TRIGGERtext.indexOf("z")){for(helper.shout("_customEvent_CountInventory"),this._ItemsAndStorageOWNED=new l,this._JustStorageOWNED=new l,e=0;1>e;)e++;this._ItemsAndStorageOWNED.h.Liquid1=this.liquid,this._JustStorageOWNED.h.Liquid1=this.liquid,opts.impure&&(this._ItemsAndStorageOWNED.h.n=G.counts)}}
+  }`)(G, helper, l, opts, log));
+  const actors = [], eng = { tasks: [{ toExecute() {} }],
+    allActors: { iterator() { let i = 0; return { hasNext: () => i < actors.length, next: () => actors[i++] }; } } };
+  const add = () => {            // what the behaviour's init does: w(this, handler) + runPeriodically
+    const inst = new C(), m = C.prototype._event_liquidboosthold;
+    if (m.__id__ == null) m.__id__ = 7;
+    inst.hx__closures__ = { [m.__id__]: m.bind(inst) };
+    const task = { toExecute: inst.hx__closures__[m.__id__], interval: 20, repeats: true };
+    eng.tasks.push(task);
+    actors.push({ behaviors: { getBehavior: n => n === 'ActorEvents_232' ? inst : null } });
+    return { inst, task };
+  };
+  return { C, G, log, eng, add };
+}
+const play = (x, ticks) => { for (let i = 0; i < ticks; i++) x.task.toExecute(x.task); };
+const state = (g, x) => JSON.stringify({ liquid: x.inst.liquid, lv: x.inst.lv, level: x.inst.level, reads: x.inst.reads,
+  maps: [x.inst._ItemsAndStorageOWNED.h, x.inst._JustStorageOWNED.h], trig: x.inst._TRIGGERtext, log: g.log });
+const out = {};
+
+const opts = { read: true, other: true };
+const v = makeGame(opts), vx = v.add(); play(vx, 80);
+const p = makeGame(opts), px = p.add();
+const origRecount = p.C.prototype._customEvent_PostOfficeIMG;
+out.msg = patch(p.eng, p.C);
+play(px, 80);
+out.same = state(v, vx) === state(p, px);
+out.counts = [v.G.counts, p.G.counts];
+const S = self.__perfPour;
+out.stats = { ticks: S.ticks, deferred: S.deferred, earlyReads: S.earlyReads, checks: S.checks, mismatches: S.mismatches, on: S.on };
+// an instance created after the patch (another scene): picked up on its first recount
+const v2 = v.add(), p2 = p.add(); play(v2, 30); play(p2, 30);
+out.lateSame = state(v, v2) === state(p, p2);
+out.instances = S.instances;
+S.uninstall();
+out.restored = px.task.toExecute === px.inst.hx__closures__[7] && p2.task.toExecute === p2.inst.hx__closures__[7]
+  && p.C.prototype._customEvent_PostOfficeIMG === origRecount
+  && 'value' in Object.getOwnPropertyDescriptor(px.inst, '_ItemsAndStorageOWNED')
+  && !px.inst.__perfPourSeen && !self.__perfPour;
+
+// a recount that isn't a pure function of the game state: the self-check turns the patch off
+const q = makeGame({ impure: true }), qx = q.add();
+patch(q.eng, q.C);
+qx.inst.liquid = 1e6;
+play(qx, 120);                                   // 119 pouring ticks: the 64th recount is checked
+out.impure = { mismatches: self.__perfPour.mismatches, on: self.__perfPour.on };
+const before = q.G.counts; qx.inst.liquid = 1000; qx.inst.n = 10; play(qx, 1);
+out.impure.offPerUnit = q.G.counts - before;     // 10 units, 10 recounts once off
+self.__perfPour.uninstall();
+
+// a game build whose decant no longer ends with the recount: left alone
+const r = makeGame({}, 'function(){this.liquid-=1}');
+out.changed = patch(r.eng, r.C);
+console.log(JSON.stringify(out));
+"""
+
+
+def test_alchemy_pour_matches_the_game_with_one_recount_per_tick(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    harness = tmp_path / "harness.js"
+    harness.write_text(POUR_HARNESS, encoding="utf-8")
+    out = json.loads(subprocess.run(["node", str(harness), str(ALCHEMY_POUR_JS)], capture_output=True, text=True,
+                                    check=True).stdout)
+    assert out["msg"] == "alchemy pour on (1 live)"
+    assert out["same"] and out["lateSame"]            # same liquid, levels, maps, mid-tick reads, call order
+    vanilla, patched = out["counts"]
+    assert vanilla == 1000 and patched < vanilla / 3  # one recount per unit vs about one per tick
+    assert out["stats"]["deferred"] > 0 and out["stats"]["earlyReads"] > 0
+    assert out["stats"]["checks"] >= 1 and out["stats"]["mismatches"] == 0 and out["stats"]["on"]
+    assert out["instances"] == 2
+    assert out["restored"]
+    assert out["impure"] == {"mismatches": 1, "on": False, "offPerUnit": 10}
+    assert out["changed"] == "alchemy pour: game code changed, not patched"
 
 
 

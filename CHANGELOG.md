@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0 (2026-12-07)
+
+- **Alchemy: holding DECANT no longer drags the game down.** The longer you hold DECANT, the
+  faster the game pours, and after every single unit it recounted everything you own. About 15
+  seconds in, that recount was all the game had time for, and it dropped to a few fps.
+  idleon-perf now does the recount once per pour step instead of once per unit. In testing, a
+  40-second hold stayed above 100 fps where it used to fall to 3-4 fps, and it poured faster.
+  Your liquids, levels and item counts come out exactly as the game leaves them. The patch checks
+  itself and switches off if they ever wouldn't. `--no-alchemy-pour` leaves it out.
+- Fixed a slowdown in the item-drop timer fix: anything holding hundreds of timers rescanned all
+  of them each time it got a new one.
+
 ## 0.12.0 (2026-12-02)
 
 - **Only ever talks to this PC.** The connection code now refuses any address that isn't
