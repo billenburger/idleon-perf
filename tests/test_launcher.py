@@ -276,11 +276,13 @@ function makeGame(opts, decant) {
   }`)(G, helper, l, opts, log));
   const actors = [], eng = { tasks: [{ toExecute() {} }],
     allActors: { iterator() { let i = 0; return { hasNext: () => i < actors.length, next: () => actors[i++] }; } } };
-  const add = () => {            // what the behaviour's init does: w(this, handler) + runPeriodically
-    const inst = new C(), m = C.prototype._event_liquidboosthold;
-    if (m.__id__ == null) m.__id__ = 7;
-    inst.hx__closures__ = { [m.__id__]: m.bind(inst) };
-    const task = { toExecute: inst.hx__closures__[m.__id__], interval: 20, repeats: true };
+  let fid = 50;                  // Haxe's bind: one cached closure per method id and instance
+  const w = (e, t) => { if (t.__id__ == null) t.__id__ = fid++;
+    const c = e.hx__closures__ || (e.hx__closures__ = {}); return c[t.__id__] || (c[t.__id__] = t.bind(e)); };
+  const add = () => {            // the behaviour's init: it recounts long before runPeriodically(20, w(...))
+    const inst = new C();
+    inst._TRIGGERtext = 'z'; inst._customEvent_PostOfficeIMG(); inst._TRIGGERtext = '';
+    const task = { toExecute: w(inst, inst._event_liquidboosthold), interval: 20, repeats: true };
     eng.tasks.push(task);
     actors.push({ behaviors: { getBehavior: n => n === 'ActorEvents_232' ? inst : null } });
     return { inst, task };
@@ -295,22 +297,27 @@ const out = {};
 const opts = { read: true, other: true };
 const v = makeGame(opts), vx = v.add(); play(vx, 80);
 const p = makeGame(opts), px = p.add();
-const origRecount = p.C.prototype._customEvent_PostOfficeIMG;
+const origRecount = p.C.prototype._customEvent_PostOfficeIMG, origHold = p.C.prototype._event_liquidboosthold;
 out.msg = patch(p.eng, p.C);
 play(px, 80);
 out.same = state(v, vx) === state(p, px);
 out.counts = [v.G.counts, p.G.counts];
 const S = self.__perfPour;
 out.stats = { ticks: S.ticks, deferred: S.deferred, earlyReads: S.earlyReads, checks: S.checks, mismatches: S.mismatches, on: S.on };
-// an instance created after the patch (another scene): picked up on its first recount
-const v2 = v.add(), p2 = p.add(); play(v2, 30); play(p2, 30);
+// an instance created after the patch (a map change, or patched at the title screen)
+const v2 = v.add(), p2 = p.add(), c0 = [v.G.counts, p.G.counts];
+play(v2, 30); play(p2, 30);
 out.lateSame = state(v, v2) === state(p, p2);
+out.lateCounts = [v.G.counts - c0[0], p.G.counts - c0[1]];
 out.instances = S.instances;
 S.uninstall();
-out.restored = px.task.toExecute === px.inst.hx__closures__[7] && p2.task.toExecute === p2.inst.hx__closures__[7]
-  && p.C.prototype._customEvent_PostOfficeIMG === origRecount
+out.restored = px.task.toExecute === px.inst.hx__closures__[origHold.__id__]
+  && p.C.prototype._event_liquidboosthold === origHold && p.C.prototype._customEvent_PostOfficeIMG === origRecount
   && 'value' in Object.getOwnPropertyDescriptor(px.inst, '_ItemsAndStorageOWNED')
-  && !px.inst.__perfPourSeen && !self.__perfPour;
+  && 'value' in Object.getOwnPropertyDescriptor(p2.inst, '_ItemsAndStorageOWNED')
+  && !px.inst.__perfPourSeen && !p2.inst.__perfPourSeen && !self.__perfPour;
+const c1 = p.G.counts; p2.inst.n = 10; play(p2, 1);
+out.lateOffPerUnit = p.G.counts - c1;           // its task keeps the patched handler, which passes through
 
 // a recount that isn't a pure function of the game state: the self-check turns the patch off
 const q = makeGame({ impure: true }), qx = q.add();
@@ -341,11 +348,13 @@ def test_alchemy_pour_matches_the_game_with_one_recount_per_tick(tmp_path):
     assert out["msg"] == "alchemy pour on (1 live)"
     assert out["same"] and out["lateSame"]            # same liquid, levels, maps, mid-tick reads, call order
     vanilla, patched = out["counts"]
-    assert vanilla == 1000 and patched < vanilla / 3  # one recount per unit vs about one per tick
+    assert vanilla == 1001 and patched < vanilla / 3  # init's + one per unit vs about one per tick
     assert out["stats"]["deferred"] > 0 and out["stats"]["earlyReads"] > 0
     assert out["stats"]["checks"] >= 1 and out["stats"]["mismatches"] == 0 and out["stats"]["on"]
+    late_vanilla, late_patched = out["lateCounts"]
+    assert late_vanilla == 435 and late_patched < late_vanilla / 3   # created after the patch, still coalesced
     assert out["instances"] == 2
-    assert out["restored"]
+    assert out["restored"] and out["lateOffPerUnit"] == 10
     assert out["impure"] == {"mismatches": 1, "on": False, "offPerUnit": 10}
     assert out["changed"] == "alchemy pour: game code changed, not patched"
 

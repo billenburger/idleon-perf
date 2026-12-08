@@ -374,8 +374,21 @@ them. A getter on the two maps runs a pending recount first if anything
 does read them mid-tick, and any other `PostOfficeIMG` call mid-tick runs it
 first too. Every 64th coalesced recount is run twice and the maps
 compared; a difference turns the patch off. The tick is the `TimedTask`
-the behaviour registered at init with a bound handler, so the patch finds
-it by that bound function and swaps in a wrapper.
+the behaviour registers in init, `runPeriodically(20, w(this,
+this._event_liquidboosthold))`, and `w` binds the method once per
+instance. So the patch replaces `_event_liquidboosthold` on the prototype,
+and every behaviour created later binds the patched handler itself; for
+ones that already exist it finds the task by the game's bound function
+and swaps in a wrapper.
+
+The first version only did the second part, lazily, on an instance's
+first recount. But init recounts (`PostOfficeIMG` "y" and "z") long
+before it registers the task, so any instance created after the patch
+was marked as seen with no task and never coalesced. Under idleon-perf,
+which patches at the title screen, that was every instance: a full
+DECANT hold logged 0 patched ticks. It passed the first live test only
+because that patch went in mid-session. Caught before release; the test
+harness now runs init's recount before registering the timer.
 
 Live, in the unpatched game with only this patch added (uncapped, Canvas
 2D), against the unpatched hold above:
@@ -388,6 +401,11 @@ Live, in the unpatched game with only this patch added (uncapped, Canvas
 124,577 recounts became 1,904; 29 self-checks, 0 mismatches, 0 mid-tick
 reads. The pour itself runs faster because the game clock no longer falls
 behind.
+
+Re-checked with the fixed version under the full idleon-perf 0.13.0 launcher
+(patched at the title screen, page reloaded, then a ~30-s hold): 3,673
+pour ticks, 160,345 recounts deferred and 2,196 run, 34 self-checks, 0
+mismatches.
 
 The bubble long-press (`BubbleHoldDown`, from the draw handler `_event_4`)
 is a separate path: one upgrade press per 4 drawn frames once it is going,
